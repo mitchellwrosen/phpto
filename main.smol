@@ -1,3 +1,14 @@
+parse-arg-spans : {n : i64, m : i64}. array u8 n, mut varray (start : i64, len : i64) m -> unit;
+parse-arg-spans {n} args out = {
+  loop 0 \start = {
+    if start < n {
+      Some len = bytes/find args[start ..] 0 else bug "a string has no zero byte";
+      varray/push! (mut out) (start, len);
+      loop (start + len + 1);
+    }
+  }
+}
+
 main : unit -> i64 ! IO;
 main _ = {
   #exit-failure : i64;
@@ -5,16 +16,22 @@ main _ = {
 
   args : {args-len : i64}. array u8 args-len = process/args();
 
-  Some first-zero-byte = bytes/find args 0 else #exit-failure;
-  if array/len args <= (first-zero-byte + 1) {
+  args-spans : varray (start : i64, len : i64) 64 = {
+    mut args-spans : varray (start : i64, len : i64) 64 = varray/empty();
+    parse-arg-spans args (mut args-spans);
+    args-spans
+  };
+
+  if varray/len args-spans < 2 {
     #exit-failure;
   }
-  Some second-zero-byte = bytes/find args[(first-zero-byte + 1) ..] 0 else #exit-failure;
 
-  filename : {filename-len : i64}. array u8 filename-len = args[(first-zero-byte + 1) ..< (first-zero-byte + 1 + second-zero-byte)];
+  filename-span : (start : i64, len : i64) = args-spans[1];
+  filename : {filename-len : i64}. array u8 filename-len = args[filename-span.start ..< (filename-span.start + filename-span.len)];
 
   mut image-buf : varray u8 16_777_216 = varray/empty();
   file/read-all! filename (mut image-buf);
+  print (varray/len image-buf);
 
   0
 }
