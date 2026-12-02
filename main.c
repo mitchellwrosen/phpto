@@ -23,7 +23,8 @@ int main(void) {
         while (plat_poll_event(&e)) {
             if (e.kind != PLAT_EVENT_MOUSE_MOVE)
                 printf("event kind=%d key=%d x=%d y=%d\n", e.kind, e.key, e.x, e.y);
-            if (e.kind == PLAT_EVENT_QUIT)
+            if (e.kind == PLAT_EVENT_QUIT ||
+                (e.kind == PLAT_EVENT_KEY_DOWN && e.key == PLAT_KEY_ESCAPE))
                 return 0;
         }
     }
