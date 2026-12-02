@@ -1,0 +1,36 @@
+#ifndef PLATFORM_H
+#define PLATFORM_H
+
+enum {
+    PLAT_EVENT_NONE = 0,
+    PLAT_EVENT_KEY_DOWN,
+    PLAT_EVENT_KEY_UP,
+    PLAT_EVENT_MOUSE_MOVE,
+    PLAT_EVENT_CLICK,
+    PLAT_EVENT_RESIZE,
+    PLAT_EVENT_QUIT,
+};
+
+// Keys, named by physical position, not by the character they type.
+enum {
+  PLAT_KEY_UNKNOWN = 0,
+  PLAT_KEY_LEFT,
+  PLAT_KEY_RIGHT,
+  PLAT_KEY_ESCAPE,
+};
+
+typedef struct {
+    int kind; // PLAT_EVENT_*
+    int key;  // key code, for key events
+    int x, y; // mouse position, or new size for RESIZE
+} PlatEvent;
+
+void plat_open_window(int w, int h, const char *title);
+
+// Returns 1 and fills *out if an event was pending, else 0. Never blocks.
+int plat_poll_event(PlatEvent *out);
+
+// Show a w*h RGBA (4 bytes per pixel) buffer in the window.
+void plat_present(const unsigned char *rgba, int w, int h);
+
+#endif
