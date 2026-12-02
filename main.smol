@@ -1,0 +1,20 @@
+main : unit -> i64 ! IO;
+main _ = {
+  #exit-failure : i64;
+  #exit-failure = 1;
+
+  args : {args-len : i64}. array u8 args-len = process/args();
+
+  Some first-zero-byte = bytes/find args 0 else #exit-failure;
+  if array/len args <= (first-zero-byte + 1) {
+    #exit-failure;
+  }
+  Some second-zero-byte = bytes/find args[(first-zero-byte + 1) ..] 0 else #exit-failure;
+
+  filename : {filename-len : i64}. array u8 filename-len = args[(first-zero-byte + 1) ..< (first-zero-byte + 1 + second-zero-byte)];
+
+  mut image-buf : varray u8 16_777_216 = varray/empty();
+  file/read-all! filename (mut image-buf);
+
+  0
+}

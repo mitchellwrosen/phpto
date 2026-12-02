@@ -63,12 +63,16 @@ static void mouse_pos(NSEvent *ev, int *x, int *y) {
 
 // Translate a macOS virtual key code (from NSEvent keyCode) to a PLAT_KEY_*.
 static int translate_key(unsigned short code) {
-  switch (code) {
-    case 123: return PLAT_KEY_LEFT;
-    case 124: return PLAT_KEY_RIGHT;
-    case 53: return PLAT_KEY_ESCAPE;
-    default: return PLAT_KEY_UNKNOWN;
-  }
+    switch (code) {
+    case 123:
+        return PLAT_KEY_LEFT;
+    case 124:
+        return PLAT_KEY_RIGHT;
+    case 53:
+        return PLAT_KEY_ESCAPE;
+    default:
+        return PLAT_KEY_UNKNOWN;
+    }
 }
 
 int plat_poll_event(PlatEvent *out) {

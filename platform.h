@@ -13,10 +13,10 @@ enum {
 
 // Keys, named by physical position, not by the character they type.
 enum {
-  PLAT_KEY_UNKNOWN = 0,
-  PLAT_KEY_LEFT,
-  PLAT_KEY_RIGHT,
-  PLAT_KEY_ESCAPE,
+    PLAT_KEY_UNKNOWN = 0,
+    PLAT_KEY_LEFT,
+    PLAT_KEY_RIGHT,
+    PLAT_KEY_ESCAPE,
 };
 
 typedef struct {
