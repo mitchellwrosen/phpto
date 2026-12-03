@@ -9,6 +9,227 @@ parse-arg-spans {n} args out = {
   }
 }
 
+u16/from-be-bytes : array u8 2 -> u16;
+u16/from-be-bytes bytes = (cast u16 bytes[0] << 8) + cast u16 bytes[1];
+
+u32/from-be-bytes : array u8 4 -> u32;
+u32/from-be-bytes bytes = {
+  (cast u32 bytes[0] << 24)
+    + (cast u32 bytes[1] << 16)
+    + (cast u32 bytes[2] << 8)
+    + cast u32 bytes[3]
+}
+
+Jpeg : type = data (
+  precision : u8,
+  height : u16,
+  width : u16,
+  // we don't support other component counts yet
+  components : array Jpeg/Component 3,
+  quant-tables : array (array u8 64) 4,
+  huffman-tables : array Jpeg/Huffman 4,
+  scan-components : array Jpeg/ScanComponent 3,
+);
+
+Jpeg/Component : type = data (
+  id : u8,
+  sampling : u8,
+  quant-table : u8,
+);
+
+Jpeg/Huffman : type = data (
+  counts : array u8 16,
+  symbols : array u8 256,
+);
+
+Jpeg/ScanComponent : type = data (
+  component-id : u8,
+  dc-table-id : u8,
+  ac-table-id : u8,
+);
+
+Jpeg/parse : {n : i64}. array u8 n -> ?(Bad | Unsupported | Ok Jpeg);
+Jpeg/parse {n} bytes = {
+  #done : ?(Bad | Unsupported | Ok Jpeg) -> ?(Bad | Unsupported | Ok Jpeg);
+  #done x = x;
+
+  if n < 2 {
+    #done ?/Bad;
+  }
+
+  // Start of image
+  if (bytes[0] != 0xFF) || (bytes[1] != 0xD8) {
+    #done ?/Bad;
+  }
+
+  mut precision : u8 = 0;
+  mut height : u16 = 0;
+  mut width : u16 = 0;
+  mut components : array Jpeg/Component 3 = array/repeat (Jpeg/Component (id = 0, sampling = 0, quant-table = 0));
+  mut quant-tables : array (array u8 64) 4 = array/repeat (array/repeat 0);
+  mut huffman-tables : array Jpeg/Huffman 4 = array/repeat (Jpeg/Huffman (counts = array/repeat 0, symbols = array/repeat 0));
+
+  loop 2i64 \segment-pos = {
+    if (n < (segment-pos + 4)) || (bytes[segment-pos] != 0xFF) {
+      #done ?/Bad;
+    }
+
+    marker : u8 = bytes[segment-pos + 1];
+    segment-length : u16 = u16/from-be-bytes bytes[(segment-pos + 2) for 2];
+
+    if segment-length < 2 {
+      #done ?/Bad;
+    }
+    next-segment-pos : i64 = segment-pos + 2 + cast i64 segment-length;
+    if n < next-segment-pos {
+      #done ?/Bad;
+    }
+
+    switch marker {
+      // Start of scan
+      0xDA = {
+        if (height == 0) || (segment-length < 12) {
+          #done ?/Bad;
+        }
+        num-scan-components : i64 = cast i64 bytes[segment-pos + 4];
+        if num-scan-components != 3 {
+          #done ?/Unsupported;
+        }
+        mut scan-components : array Jpeg/ScanComponent 3 = array/repeat (Jpeg/ScanComponent (component-id = 0, dc-table-id = 0, ac-table-id = 0));
+        along (0 ..< num-scan-components) \i = {
+          k : i64 = (segment-pos + 5) + (i * 2);
+          component-id : u8 = bytes[k];
+          if component-id != components[i].id {
+            #done ?/Bad;
+          }
+          dc-table-id : u8 = bytes[k + 1] >> 4;
+          if dc-table-id >= 2 {
+            #done ?/Bad;
+          }
+          ac-table-id : u8 = bytes[k + 1] & 0xF;
+          if ac-table-id >= 2 {
+            #done ?/Bad;
+          }
+          quant-table-id : u8 = components[i].quant-table;
+          if (quant-table-id >= 4)
+            || (bytes/find quant-tables[cast i64 quant-table-id] 0 != ?/None)
+            || all-zero? huffman-tables[cast i64 dc-table-id].counts
+            || all-zero? huffman-tables[2 + cast i64 ac-table-id].counts {
+            #done ?/Bad;
+          }
+          set scan-components[i] = Jpeg/ScanComponent (component-id, dc-table-id, ac-table-id);
+        }
+        ?/Ok (Jpeg (precision, height, width, components, quant-tables, huffman-tables, scan-components))
+      }
+
+      // Start of frame (baseline DCT)
+      0xC0 = {
+        if segment-length < 8 {
+          #done ?/Bad;
+        }
+        set precision = bytes[segment-pos + 4];
+        set height = u16/from-be-bytes bytes[(segment-pos + 5) for 2];
+        set width = u16/from-be-bytes bytes[(segment-pos + 7) for 2];
+        num-components : u8 = bytes[segment-pos + 9];
+        if num-components != 3 {
+          #done ?/Unsupported;
+        }
+        if segment-length < (8 + (3 * cast u16 num-components)) {
+          #done ?/Bad;
+        }
+        for (0 ..< cast i64 num-components) \c = {
+          k : i64 = (segment-pos + 10) + (3 * c);
+          set components[c] = Jpeg/Component (id = bytes[k], sampling = bytes[k + 1], quant-table = bytes[k + 2]);
+        }
+        loop next-segment-pos;
+      }
+
+      // Define Huffman table(s)
+      0xC4 = {
+        loop (segment-pos + 4) \table-pos = {
+          if table-pos < next-segment-pos {
+            if next-segment-pos < (table-pos + 17) {
+              #done ?/Bad;
+            }
+            table-header : u8 = bytes[table-pos];
+            table-class : u8 = table-header >> 4;
+            if table-class >= 2 {
+              #done ?/Bad;
+            }
+            table-id : u8 = table-header & 0xF;
+            if table-id >= 2 {
+              #done (if table-id >= 4 { ?/Bad } else { ?/Unsupported });
+            }
+            mut symbol-count : i64 = 0;
+            for (0 ..< 16) \c = {
+              set symbol-count = symbol-count + cast i64 bytes[table-pos + 1 + c];
+            }
+            if symbol-count > 256 {
+              #done ?/Bad;
+            }
+            next-table-pos : i64 = table-pos + 17 + symbol-count;
+            if next-segment-pos < next-table-pos {
+              #done ?/Bad;
+            }
+            slot : i64 = cast i64 ((table-class * 2) + table-id);
+            set huffman-tables[slot].counts = bytes[(table-pos + 1) for 16];
+            for (0 ..< symbol-count) \k = {
+              set huffman-tables[slot].symbols[k] = bytes[table-pos + 17 + k];
+            }
+            loop next-table-pos;
+          }
+        }
+
+        loop next-segment-pos;
+      }
+
+      // Define quantization table(s)
+      0xDB = {
+        loop (segment-pos + 4) \table-pos = {
+          if table-pos < next-segment-pos {
+            if next-segment-pos < (table-pos + 65) {
+              #done ?/Bad;
+            }
+            table-header : u8 = bytes[table-pos];
+            table-precision : u8 = table-header >> 4;
+            if table-precision != 0 {
+              #done ?/Unsupported;
+            }
+            table-id : u8 = table-header & 0xF;
+            if table-id >= 4 {
+              #done ?/Bad;
+            }
+            set quant-tables[cast i64 table-id] = bytes[(table-pos + 1) for 64];
+            loop (table-pos + 65);
+          }
+        }
+
+        loop next-segment-pos;
+      }
+
+      // Application segments
+      0xE0 ..= 0xEF = loop next-segment-pos;
+
+      // Comment
+      0xFE = loop next-segment-pos;
+
+      (0xC1 ..= 0xC3) | (0xC5 ..= 0xC7) | (0xC9 ..= 0xCB) | (0xCC ..= 0xCF) | 0xDD = ?/Unsupported;
+
+      else ?/Bad;
+    }
+  }
+}
+where {
+  all-zero? : array u8 16 -> bool;
+  all-zero? bytes = {
+    along #f bytes \b = {
+      if b != 0 {
+        #f false;
+      }
+    } else true
+  }
+}
+
 main : unit -> i64 ! IO;
 main _ = {
   #exit-failure : i64;
@@ -31,7 +252,16 @@ main _ = {
 
   mut image-buf : varray u8 16_777_216 = varray/empty();
   file/read-all! filename (mut image-buf);
-  print (varray/len image-buf);
+
+  switch Jpeg/parse image-buf[0 ..] {
+    Bad = {}
+    Unsupported = {}
+    Ok jpeg = {
+      print jpeg.precision;
+      print jpeg.height;
+      print jpeg.width;
+    }
+  }
 
   0
 }
