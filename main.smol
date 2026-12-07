@@ -581,6 +581,115 @@ Jpeg/decode {m} jpeg colors bytes planes rgb = {
   ?/Done
 }
 
+// Reads a block for `Jpeg/decode-eighth`: its DC coefficient is added to `dc-prediction` (the coefficient before the
+// quantization table), and its AC coefficients are read past.
+Jpeg/read-dc : {n : i64}. array u8 n, mut BitReader, Jpeg/Huffman, Jpeg/Huffman, mut i64 -> unit;
+Jpeg/read-dc bytes reader dc-table ac-table dc-prediction = {
+  if reader.bits-left < 32 {
+    BitReader/refill bytes (mut reader);
+  }
+  dc-category : u8 = Huffman/decode-symbol bytes (mut reader) dc-table;
+  set dc-prediction = dc-prediction + BitReader/receive-extend (mut reader) dc-category;
+
+  #done : unit;
+  #done = {}
+
+  loop 1i64 \k = {
+    if k >= 64 {
+      #done;
+    }
+    if reader.bits-left < 32 {
+      BitReader/refill bytes (mut reader);
+    }
+    // One or two symbols at a time, as in `Jpeg/decode-block-reduced`.
+    if k < 48 {
+      skipping : u16 = ac-table.skip[cast! i64 (BitReader/peek reader 12)];
+      if skipping != 0 {
+        BitReader/skip (mut reader) (cast! u8 (skipping & 0xF));
+        if (skipping & 0x400) != 0 {
+          #done;
+        }
+        loop (k + cast i64 ((skipping >> 4) & 0x3F));
+      }
+    }
+    fast : u32 = ac-table.fast[cast! i64 (BitReader/peek reader 9)];
+    if fast != 0 {
+      BitReader/skip (mut reader) (cast! u8 (fast & 0xFF));
+      run : i64 = cast i64 ((fast >> 8) & 0xFF);
+      if (cast i64 (fast >> 16) - 256) == 0 {
+        if run == 0 {
+          #done;
+        }
+        loop (k + 16);
+      }
+      loop (k + run + 1);
+    }
+    entry : u16 = ac-table.lookup[cast! i64 (BitReader/peek reader 9)];
+    symbol : u8 = if entry != 0 {
+      BitReader/skip (mut reader) (cast! u8 ((entry >> 8) & 0xF));
+      cast! u8 (entry & 0xFF)
+    } else {
+      Huffman/decode-symbol bytes (mut reader) ac-table
+    };
+    if symbol == 0x00 {
+      #done;
+    }
+    if symbol == 0xF0 {
+      loop (k + 16);
+    }
+    BitReader/skip (mut reader) (symbol & 0xF);
+    loop (k + cast i64 (symbol >> 4) + 1);
+  }
+}
+
+// A picture an eighth as wide and tall, each pixel the average of its block, which is the DC coefficient. It is
+// `Jpeg/decode-reduced` with a scale of 1, and the same picture, made without looking at any other coefficient.
+Jpeg/decode-eighth : {n : i64, m : i64, r : i64}. Jpeg/Header, Jpeg/Colors, array u8 n, mut array (array u8 m) 3, mut varray u8 r -> ?(TooBig | Done);
+Jpeg/decode-eighth {m} jpeg colors bytes planes rgb = {
+  #done : ?(TooBig | Done) -> ?(TooBig | Done);
+  #done x = x;
+
+  mut reader : BitReader = BitReader (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
+  mut dc-predictions : array i64 3 = array/repeat 0;
+
+  units-across : i64 = Jpeg/units-across jpeg;
+  units-down : i64 = Jpeg/units-down jpeg;
+  if ((units-across * Jpeg/max-horizontal jpeg) * (units-down * Jpeg/max-vertical jpeg)) > m {
+    #done ?/TooBig;
+  }
+
+  for (0i64 ..< units-down) \unit-row = {
+    for (0i64 ..< units-across) \unit-column = {
+      for (0i64 ..< 3) \c = {
+        component : Jpeg/Component = jpeg.components[c];
+        scan-component : Jpeg/ScanComponent = jpeg.scan-components[c];
+        horizontal : i64 = cast i64 (component.sampling >> 4);
+        vertical : i64 = cast i64 (component.sampling & 0xF);
+        dc-table-id : i64 = cast i64 scan-component.dc-table-id;
+        ac-table-id : i64 = 2 + cast i64 scan-component.ac-table-id;
+        dc-quant : i64 = cast i64 jpeg.quant-tables[cast i64 component.quant-table][0];
+        plane-width : i64 = units-across * horizontal;
+        for (0i64 ..< (horizontal * vertical)) \i = {
+          Jpeg/read-dc bytes (mut reader) jpeg.huffman-tables[dc-table-id] jpeg.huffman-tables[ac-table-id] (mut dc-predictions[c]);
+          // The average, rounded to the nearest and kept in 0 to 255; the same as `Jpeg/clamp-byte` of the float.
+          sample : i64 = (((dc-predictions[c] * dc-quant) + 4) >> 3) + 128;
+          row : i64 = (unit-row * vertical) + (i / horizontal);
+          column : i64 = (unit-column * horizontal) + (i % horizontal);
+          set planes[c][(row * plane-width) + column] = when {
+            sample < 0 = 0;
+            sample > 255 = 255;
+            else cast! u8 sample;
+          };
+        }
+      }
+    }
+  }
+
+  Jpeg/to-rgb jpeg colors planes (mut rgb) 0 (((cast i64 jpeg.height) + 7) / 8);
+
+  ?/Done
+}
+
 // A smaller picture, with `scale` samples across and down for each 8 by 8 block: 1 makes it an eighth as wide and tall,
 // each block its average (the DC coefficient), and 2 makes it a quarter, from the four lowest coefficients of each block.
 // `planes` get a plane as wide as its blocks are across times `scale`, and `rgb` gets the picture, (width + step - 1) /
@@ -1120,7 +1229,8 @@ load-photo path shrink image-buf planes small-planes rgb = {
   Rgb/ensure (mut rgb) (colors.width * (((cast i64 jpeg.height) + (shrink - 1)) / shrink) * 3);
   if shrink != 1 {
     decode-start : u64 = now();
-    Done = Jpeg/decode-reduced jpeg colors (8 / shrink) image-buf[0 ..] (mut small-planes) (mut rgb) else switch {
+    // An eighth has a decoder of its own, a quarter the general one.
+    Done = (if shrink == 8 { Jpeg/decode-eighth jpeg colors image-buf[0 ..] (mut small-planes) (mut rgb) } else { Jpeg/decode-reduced jpeg colors (8 / shrink) image-buf[0 ..] (mut small-planes) (mut rgb) }) else switch {
       TooBig = {
         err-piece "too big\n";
         #done ?/Failed;
