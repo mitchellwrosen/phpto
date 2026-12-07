@@ -43,6 +43,9 @@ Jpeg/Huffman : type = data (
   // By the next 9 bits: bits used (low byte), run (next byte), value + 256 (from bit 16); 0 if the code and its extra
   // bits do not fit in 9 bits.
   fast : array u32 512,
+  // For AC tables, by the next 12 bits: how to read past one or two symbols at once, when only the sizes matter. Bits used
+  // (low 4 bits), positions advanced (next 6 bits) and 1 << 10 if the block ends; 0 if the first symbol is not in `fast`.
+  skip : array u16 4096,
 );
 
 Jpeg/ScanComponent : type = data (
@@ -73,7 +76,7 @@ Jpeg/Header/parse {n} bytes = {
   mut width : u16 = 0;
   mut components : array Jpeg/Component 3 = array/repeat (Jpeg/Component (id = 0, sampling = 0, quant-table = 0));
   mut quant-tables : array (array u8 64) 4 = array/repeat (array/repeat 0);
-  mut huffman-tables : array Jpeg/Huffman 4 = array/repeat (Jpeg/Huffman (counts = array/repeat 0, symbols = array/repeat 0, lookup = array/repeat 0, fast = array/repeat 0));
+  mut huffman-tables : array Jpeg/Huffman 4 = array/repeat (Jpeg/Huffman (counts = array/repeat 0, symbols = array/repeat 0, lookup = array/repeat 0, fast = array/repeat 0, skip = array/repeat 0));
 
   loop 2i64 \segment-pos = {
     if (n < (segment-pos + 4)) || (bytes[segment-pos] != 0xFF) {
@@ -188,6 +191,9 @@ Jpeg/Header/parse {n} bytes = {
             }
             Jpeg/Huffman/build-lookup (mut huffman-tables[slot]);
             Jpeg/Huffman/build-fast (mut huffman-tables[slot]);
+            if table-class == 1 {
+              Jpeg/Huffman/build-skip (mut huffman-tables[slot]);
+            }
             loop next-table-pos;
           }
         }
@@ -242,25 +248,29 @@ BitReader : type = data (
 // A 00 after an FF is stuffing, not data, and is skipped. At a real marker nothing more is loaded: `pos` stays on it.
 BitReader/refill : {n : i64}. array u8 n, mut BitReader -> unit;
 BitReader/refill bytes reader = {
-  for (0u8 ..< 8) \_ = {
-    if reader.bits-left <= 56 {
-      mut loaded : u64 = 0;
-      if reader.pos < array/len bytes {
-        byte : u8 = bytes[reader.pos];
-        when {
-          byte != 0xFF = {
-            set loaded = cast u64 byte;
-            set reader.pos = reader.pos + 1;
-          }
-          bytes[reader.pos + 1] == 0x00 = {
-            set loaded = 0xFF;
-            set reader.pos = reader.pos + 2;
-          }
+  #done : unit;
+  #done = {}
+
+  along (0u8 ..< 8) \_ = {
+    if reader.bits-left > 56 {
+      #done;
+    }
+    mut loaded : u64 = 0;
+    if reader.pos < array/len bytes {
+      byte : u8 = bytes[reader.pos];
+      when {
+        byte != 0xFF = {
+          set loaded = cast u64 byte;
+          set reader.pos = reader.pos + 1;
+        }
+        bytes[reader.pos + 1] == 0x00 = {
+          set loaded = 0xFF;
+          set reader.pos = reader.pos + 2;
         }
       }
-      set reader.buffer = reader.buffer | (loaded << (56 - reader.bits-left));
-      set reader.bits-left = reader.bits-left + 8;
     }
+    set reader.buffer = reader.buffer | (loaded << (56 - reader.bits-left));
+    set reader.bits-left = reader.bits-left + 8;
   }
 }
 
@@ -372,6 +382,19 @@ Jpeg/decode-block-reduced bytes reader dc-table ac-table quant-table dc-predicti
     }
     if reader.bits-left < 32 {
       BitReader/refill bytes (mut reader);
+    }
+    // Past the coefficients that are kept, one or two symbols at a time are read past. Not from position 48 on: a symbol
+    // moves at most 16 positions, and one that ends the block has no end-of-block symbol after it, so a second symbol
+    // would be the next block's.
+    if (k >= wanted) && (k < 48) {
+      skipping : u16 = ac-table.skip[cast! i64 (BitReader/peek reader 12)];
+      if skipping != 0 {
+        BitReader/skip (mut reader) (cast! u8 (skipping & 0xF));
+        if (skipping & 0x400) != 0 {
+          #done;
+        }
+        loop (k + cast i64 ((skipping >> 4) & 0x3F));
+      }
     }
     // Code and extra bits all in the next 9 bits: one lookup gives the run and the value. A value of 0 is the end of
     // the block (run 0) or 16 zeros.
@@ -778,6 +801,41 @@ Jpeg/Huffman/build-lookup table = {
     }
     set index = index + count;
     set code = (code + count) << 1;
+  }
+}
+
+// How far a symbol in `fast` moves the position: its run and 1, or 16 for 16 zeros; and 0 for the end of the block, which is
+// the 1 << 10 flag.
+Jpeg/Huffman/fast-advance : u32 -> u16;
+Jpeg/Huffman/fast-advance fast = {
+  run : u16 = cast! u16 ((fast >> 8) & 0xFF);
+  value : i64 = cast i64 (fast >> 16) - 256;
+  when {
+    value != 0 = (run + 1) << 4;
+    run != 0 = 0x100;
+    else 0x400;
+  }
+}
+
+Jpeg/Huffman/build-skip : mut Jpeg/Huffman -> unit;
+Jpeg/Huffman/build-skip table = {
+  for (0i64 ..< 4096) \i = {
+    first : u32 = table.fast[i >> 3];
+    if first != 0 {
+      first-bits : u16 = cast! u16 (first & 0xFF);
+      first-step : u16 = Jpeg/Huffman/fast-advance first;
+      mut entry : u16 = first-bits | first-step;
+      // A second symbol only counts if all of it is inside the 12 bits.
+      if (first-step & 0x400) == 0 {
+        rest : i64 = (i << cast! u8 first-bits) & 0xFFF;
+        second : u32 = table.fast[rest >> 3];
+        if (second != 0) && ((first-bits + cast! u16 (second & 0xFF)) <= 12) {
+          second-step : u16 = Jpeg/Huffman/fast-advance second;
+          set entry = (first-bits + cast! u16 (second & 0xFF)) | (((first-step & 0x3F0) + (second-step & 0x3F0)) | (second-step & 0x400));
+        }
+      }
+      set table.skip[i] = entry;
+    }
   }
 }
 
