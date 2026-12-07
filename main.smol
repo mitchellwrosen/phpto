@@ -24,7 +24,8 @@ Jpeg/Header : type = data (
   width : u16,
   components : array Jpeg/Component 3,
   quant-tables : array (array u8 64) 4,
-  huffman-tables : array Jpeg/Huffman 4,
+  dc-tables : array Jpeg/Dc-table 2,
+  ac-tables : array Jpeg/Ac-table 2,
   scan-components : array Jpeg/ScanComponent 3,
   scan-start : i64,
 );
@@ -40,15 +41,24 @@ Jpeg/Huffman : type = data (
   symbols : array u8 256,
   // By the next 9 bits: code length (high byte) and symbol (low byte); 0 for a longer code.
   lookup : array u16 512,
+);
+
+Jpeg/Dc-table : type = data (
+  huffman : Jpeg/Huffman,
+  // By the next 12 bits: bits used (low 4 bits) and the difference plus 2048, when the code and its extra bits fit in 12
+  // bits; 0 if not.
+  fast : array u16 4096,
+);
+
+Jpeg/Ac-table : type = data (
+  huffman : Jpeg/Huffman,
   // By the next 9 bits: bits used (low byte), run (next byte), value + 256 (from bit 16); 0 if the code and its extra
   // bits do not fit in 9 bits.
   fast : array u32 512,
-  // For AC tables, by the next 12 bits: how to read past one or two symbols at once, when only the sizes matter. Bits used
-  // (low 4 bits), positions advanced (next 6 bits) and 1 << 10 if the block ends; 0 if the first symbol is not in `fast`.
+  // By the next 12 bits: how to read past one or two symbols at once, when only the sizes matter. Bits used (low 4
+  // bits), positions advanced (next 6 bits) and 1 << 10 if the block ends; 0 if the first symbol's code and extra bits do
+  // not fit in the 12 bits.
   skip : array u16 4096,
-  // For DC tables, by the next 12 bits: bits used (low 4 bits) and the difference plus 2048, when the code and its extra
-  // bits fit in 12 bits; 0 if not.
-  dc-fast : array u16 4096,
 );
 
 Jpeg/ScanComponent : type = data (
@@ -56,6 +66,68 @@ Jpeg/ScanComponent : type = data (
   dc-table-id : u8,
   ac-table-id : u8,
 );
+
+// The Multi-Picture index is an APP2 segment that starts with "MPF" and a zero, and holds a TIFF-style table. Its image
+// entries are 16 bytes each (attributes, size, offset from the start of the TIFF header, two more numbers), and the
+// first entry is the photo itself.
+Jpeg/Mpf/u16 : {n : i64}. array u8 n, i64, bool -> i64;
+Jpeg/Mpf/u16 bytes at big-endian = if big-endian {
+  cast i64 (u16/from-be-bytes bytes[at for 2])
+} else {
+  cast i64 (u16/from-le-bytes bytes[at for 2])
+};
+
+Jpeg/Mpf/u32 : {n : i64}. array u8 n, i64, bool -> i64;
+Jpeg/Mpf/u32 bytes at big-endian = if big-endian {
+  cast i64 (u32/swap-bytes (u32/from-le-bytes bytes[at for 4]))
+} else {
+  cast i64 (u32/from-le-bytes bytes[at for 4])
+};
+
+// Where the file's second image starts in `bytes` and how many bytes it has, if the file lists one. Cameras keep a preview
+// there.
+Jpeg/Mpf/second-image : {n : i64}. array u8 n -> ?(None | Ok (start : i64, size : i64));
+Jpeg/Mpf/second-image {n} bytes = {
+  #done : ?(None | Ok (start : i64, size : i64)) -> ?(None | Ok (start : i64, size : i64));
+  #done x = x;
+
+  loop 2i64 \segment-pos = {
+    if (segment-pos + 4) > n {
+      #done ?/None;
+    }
+    // A marker, and not the start of the scan: the headers are over there.
+    if (bytes[segment-pos] != 0xFF) || (bytes[segment-pos + 1] == 0xDA) {
+      #done ?/None;
+    }
+    length : i64 = cast i64 (u16/from-be-bytes bytes[(segment-pos + 2) for 2]);
+    next-segment-pos : i64 = segment-pos + 2 + length;
+    if (bytes[segment-pos + 1] == 0xE2) && (length >= 16) && (next-segment-pos <= n) && (u32/from-le-bytes bytes[(segment-pos + 4) for 4] == 0x0046504D) {
+      // The offsets in the table count from here, the byte order mark.
+      tiff : i64 = segment-pos + 8;
+      big-endian : bool = bytes[tiff] == 0x4D;
+      table : i64 = tiff + Jpeg/Mpf/u32 bytes (tiff + 4) big-endian;
+      entries : i64 = Jpeg/Mpf/u16 bytes table big-endian;
+      if (table + 2 + (entries * 12)) > n {
+        #done ?/None;
+      }
+      loop 0i64 \k = {
+        if k < entries {
+          field : i64 = table + 2 + (k * 12);
+          // The list of images, as bytes: 16 for each.
+          if (Jpeg/Mpf/u16 bytes field big-endian == 0xB002) && (Jpeg/Mpf/u32 bytes (field + 4) big-endian >= 32) {
+            list : i64 = tiff + Jpeg/Mpf/u32 bytes (field + 8) big-endian;
+            if (list + 32) > n {
+              #done ?/None;
+            }
+            #done (?/Ok (start = tiff + Jpeg/Mpf/u32 bytes (list + 24) big-endian, size = Jpeg/Mpf/u32 bytes (list + 20) big-endian));
+          }
+          loop (k + 1);
+        }
+      }
+    }
+    loop next-segment-pos;
+  }
+}
 
 Jpeg/Header/parse : {n : i64}. array u8 n -> ?(Bad | Unsupported | Ok Jpeg/Header);
 Jpeg/Header/parse {n} bytes = {
@@ -79,7 +151,8 @@ Jpeg/Header/parse {n} bytes = {
   mut width : u16 = 0;
   mut components : array Jpeg/Component 3 = array/repeat (Jpeg/Component (id = 0, sampling = 0, quant-table = 0));
   mut quant-tables : array (array u8 64) 4 = array/repeat (array/repeat 0);
-  mut huffman-tables : array Jpeg/Huffman 4 = array/repeat (Jpeg/Huffman (counts = array/repeat 0, symbols = array/repeat 0, lookup = array/repeat 0, fast = array/repeat 0, skip = array/repeat 0, dc-fast = array/repeat 0));
+  mut dc-tables : array Jpeg/Dc-table 2 = array/repeat (Jpeg/Dc-table (huffman = Jpeg/Huffman (counts = array/repeat 0, symbols = array/repeat 0, lookup = array/repeat 0), fast = array/repeat 0));
+  mut ac-tables : array Jpeg/Ac-table 2 = array/repeat (Jpeg/Ac-table (huffman = Jpeg/Huffman (counts = array/repeat 0, symbols = array/repeat 0, lookup = array/repeat 0), fast = array/repeat 0, skip = array/repeat 0));
 
   loop 2i64 \segment-pos = {
     if (n < (segment-pos + 4)) || (bytes[segment-pos] != 0xFF) {
@@ -125,13 +198,13 @@ Jpeg/Header/parse {n} bytes = {
           quant-table-id : u8 = components[i].quant-table;
           if (quant-table-id >= 4)
             || (u8s/find quant-tables[cast i64 quant-table-id] 0 != ?/None)
-            || u8s/all-zero? huffman-tables[cast i64 dc-table-id].counts
-            || u8s/all-zero? huffman-tables[2 + cast i64 ac-table-id].counts {
+            || u8s/all-zero? dc-tables[cast i64 dc-table-id].huffman.counts
+            || u8s/all-zero? ac-tables[cast i64 ac-table-id].huffman.counts {
             #bad;
           }
           set scan-components[i] = Jpeg/ScanComponent (component-id, dc-table-id, ac-table-id);
         }
-        ?/Ok (Jpeg/Header (precision, height, width, components, quant-tables, huffman-tables, scan-components, scan-start = next-segment-pos))
+        ?/Ok (Jpeg/Header (precision, height, width, components, quant-tables, dc-tables, ac-tables, scan-components, scan-start = next-segment-pos))
       }
 
       // Start of frame (baseline DCT)
@@ -187,17 +260,14 @@ Jpeg/Header/parse {n} bytes = {
             if next-segment-pos < next-table-pos {
               #bad;
             }
-            slot : i64 = cast i64 ((table-class * 2) + table-id);
-            set huffman-tables[slot].counts = bytes[(table-pos + 1) for 16];
-            for (0 ..< symbol-count) \k = {
-              set huffman-tables[slot].symbols[k] = bytes[table-pos + 17 + k];
-            }
-            Jpeg/Huffman/build-lookup (mut huffman-tables[slot]);
-            Jpeg/Huffman/build-fast (mut huffman-tables[slot]);
-            if table-class == 1 {
-              Jpeg/Huffman/build-skip (mut huffman-tables[slot]);
+            slot : i64 = cast i64 table-id;
+            if table-class == 0 {
+              Jpeg/Huffman/read (mut dc-tables[slot].huffman) bytes table-pos symbol-count;
+              Jpeg/Huffman/build-dc-fast (mut dc-tables[slot]);
             } else {
-              Jpeg/Huffman/build-dc-fast (mut huffman-tables[slot]);
+              Jpeg/Huffman/read (mut ac-tables[slot].huffman) bytes table-pos symbol-count;
+              Jpeg/Huffman/build-fast (mut ac-tables[slot]);
+              Jpeg/Huffman/build-skip (mut ac-tables[slot]);
             }
             loop next-table-pos;
           }
@@ -303,17 +373,17 @@ Jpeg/Bits/skip reader count = {
 
 // Puts each non-zero coefficient, dequantized, in `natural` (which is all zero beforehand) at its place in the block,
 // and sets the bit of its row in `row-mask`.
-Jpeg/decode-block : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Huffman, Jpeg/Huffman, array u8 64, mut i64, mut array f32 64, mut u8 -> unit;
+Jpeg/decode-block : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Dc-table, Jpeg/Ac-table, array u8 64, mut i64, mut array f32 64, mut u8 -> unit;
 Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natural row-mask = {
   if reader.bits-left < 32 {
     Jpeg/Bits/refill (mut reader) bytes;
   }
-  dc : u16 = dc-table.dc-fast[Jpeg/Bits/peek reader 12];
+  dc : u16 = dc-table.fast[Jpeg/Bits/peek reader 12];
   if dc != 0 {
-    Jpeg/Bits/skip (mut reader) (cast! u8 (dc & 0xF));
+    Jpeg/Bits/skip (mut reader) (cast% u8 (dc & 0xF));
     set dc-prediction = dc-prediction + (cast i64 (dc >> 4) - 2048);
   } else {
-    dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table;
+    dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table.huffman;
     set dc-prediction = dc-prediction + Jpeg/Bits/read-signed (mut reader) dc-size;
   }
   set natural[0] = cast! f32 (dc-prediction * cast i64 quant-table[0]);
@@ -349,12 +419,12 @@ Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natur
       }
       #done;
     }
-    entry : u16 = ac-table.lookup[Jpeg/Bits/peek reader 9];
+    entry : u16 = ac-table.huffman.lookup[Jpeg/Bits/peek reader 9];
     symbol : u8 = if entry != 0 {
-      Jpeg/Bits/skip (mut reader) (cast! u8 (entry >> 8));
+      Jpeg/Bits/skip (mut reader) (cast% u8 (entry >> 8));
       cast% u8 entry
     } else {
-      Jpeg/Huffman/decode-symbol (mut reader) ac-table
+      Jpeg/Huffman/decode-symbol (mut reader) ac-table.huffman
     };
     if symbol == 0x00 {
       #done;
@@ -376,12 +446,12 @@ Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natur
 // Reads a block for `Jpeg/decode-quarter`: only the DC and the three lowest AC coefficients (zigzag positions 1, 2 and 4,
 // which are `natural[1]`, `[8]` and `[9]`) are kept in `natural`; the rest are read past. Those three are the only ones the
 // caller must set to 0 again.
-Jpeg/decode-block-quarter : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Huffman, Jpeg/Huffman, array u8 64, mut i64, mut array f32 64 -> unit;
+Jpeg/decode-block-quarter : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Dc-table, Jpeg/Ac-table, array u8 64, mut i64, mut array f32 64 -> unit;
 Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-prediction natural = {
   if reader.bits-left < 32 {
     Jpeg/Bits/refill (mut reader) bytes;
   }
-  dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table;
+  dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table.huffman;
 
   set dc-prediction = dc-prediction + Jpeg/Bits/read-signed (mut reader) dc-size;
   set natural[0] = cast! f32 (dc-prediction * cast i64 quant-table[0]);
@@ -402,7 +472,7 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
     if (k >= 5) && (k < 48) {
       skipping : u16 = ac-table.skip[Jpeg/Bits/peek reader 12];
       if skipping != 0 {
-        Jpeg/Bits/skip (mut reader) (cast! u8 (skipping & 0xF));
+        Jpeg/Bits/skip (mut reader) (cast% u8 (skipping & 0xF));
         if (skipping & 0x400) != 0 {
           #done;
         }
@@ -431,12 +501,12 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
       }
       #done;
     }
-    entry : u16 = ac-table.lookup[Jpeg/Bits/peek reader 9];
+    entry : u16 = ac-table.huffman.lookup[Jpeg/Bits/peek reader 9];
     symbol : u8 = if entry != 0 {
-      Jpeg/Bits/skip (mut reader) (cast! u8 (entry >> 8));
+      Jpeg/Bits/skip (mut reader) (cast% u8 (entry >> 8));
       cast% u8 entry
     } else {
-      Jpeg/Huffman/decode-symbol (mut reader) ac-table
+      Jpeg/Huffman/decode-symbol (mut reader) ac-table.huffman
     };
     if symbol == 0x00 {
       #done;
@@ -544,24 +614,26 @@ Jpeg/decode-unit-row jpeg bytes reader dc-predictions planes = {
       vertical : i64 = cast i64 (component.sampling & 0xF);
       plane-width : i64 = units-across * horizontal * 8;
       dc-table-id : i64 = cast i64 scan-component.dc-table-id;
-      ac-table-id : i64 = 2 + cast i64 scan-component.ac-table-id;
+      ac-table-id : i64 = cast i64 scan-component.ac-table-id;
       quant-table-id : i64 = cast i64 component.quant-table;
-      for (0i64 ..< (horizontal * vertical)) \i = {
-        // A bit for each row of `natural` that has a coefficient; the first row always has the DC.
-        mut row-mask : u8 = 1;
-        Jpeg/decode-block bytes (mut reader) jpeg.huffman-tables[dc-table-id] jpeg.huffman-tables[ac-table-id] jpeg.quant-tables[quant-table-id] (mut dc-predictions[c]) (mut natural) (mut row-mask);
-        Jpeg/idct natural row-mask (mut block);
-        for (0i64 ..< 8) \v = {
-          if ((row-mask >> cast! u8 v) & 1) != 0 {
-            set natural[(v * 8) for 8] = array/repeat 0.0;
+      for (0i64 ..< vertical) \block-row = {
+        for (0i64 ..< horizontal) \block-column = {
+          // A bit for each row of `natural` that has a coefficient; the first row always has the DC.
+          mut row-mask : u8 = 1;
+          Jpeg/decode-block bytes (mut reader) jpeg.dc-tables[dc-table-id] jpeg.ac-tables[ac-table-id] jpeg.quant-tables[quant-table-id] (mut dc-predictions[c]) (mut natural) (mut row-mask);
+          Jpeg/idct natural row-mask (mut block);
+          for (0i64 ..< 8) \v = {
+            if ((row-mask >> cast! u8 v) & 1) != 0 {
+              set natural[(v * 8) for 8] = array/repeat 0.0;
+            }
           }
-        }
-        left : i64 = ((unit-column * horizontal) + (i % horizontal)) * 8;
-        top : i64 = (i / horizontal) * 8;
-        mut at : i64 = (top * plane-width) + left;
-        for (0i64 ..< 8) \row = {
-          set planes[c][at for 8] = block[(row * 8) for 8];
-          set at = at + plane-width;
+          left : i64 = ((unit-column * horizontal) + block-column) * 8;
+          top : i64 = block-row * 8;
+          mut at : i64 = (top * plane-width) + left;
+          for (0i64 ..< 8) \row = {
+            set planes[c][at for 8] = block[(row * 8) for 8];
+            set at = at + plane-width;
+          }
         }
       }
     }
@@ -599,17 +671,17 @@ Jpeg/decode {m} jpeg colors bytes planes rgb = {
 
 // Reads a block for `Jpeg/decode-eighth`: its DC coefficient is added to `dc-prediction` (the coefficient before the
 // quantization table), and its AC coefficients are read past.
-Jpeg/read-dc : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Huffman, Jpeg/Huffman, mut i64 -> unit;
-Jpeg/read-dc bytes reader dc-table ac-table dc-prediction = {
+Jpeg/decode-block-eighth : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Dc-table, Jpeg/Ac-table, mut i64 -> unit;
+Jpeg/decode-block-eighth bytes reader dc-table ac-table dc-prediction = {
   if reader.bits-left < 32 {
     Jpeg/Bits/refill (mut reader) bytes;
   }
-  dc : u16 = dc-table.dc-fast[Jpeg/Bits/peek reader 12];
+  dc : u16 = dc-table.fast[Jpeg/Bits/peek reader 12];
   if dc != 0 {
-    Jpeg/Bits/skip (mut reader) (cast! u8 (dc & 0xF));
+    Jpeg/Bits/skip (mut reader) (cast% u8 (dc & 0xF));
     set dc-prediction = dc-prediction + (cast i64 (dc >> 4) - 2048);
   } else {
-    dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table;
+    dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table.huffman;
     set dc-prediction = dc-prediction + Jpeg/Bits/read-signed (mut reader) dc-size;
   }
 
@@ -627,7 +699,7 @@ Jpeg/read-dc bytes reader dc-table ac-table dc-prediction = {
     if k < 48 {
       skipping : u16 = ac-table.skip[Jpeg/Bits/peek reader 12];
       if skipping != 0 {
-        Jpeg/Bits/skip (mut reader) (cast! u8 (skipping & 0xF));
+        Jpeg/Bits/skip (mut reader) (cast% u8 (skipping & 0xF));
         if (skipping & 0x400) != 0 {
           #done;
         }
@@ -646,12 +718,12 @@ Jpeg/read-dc bytes reader dc-table ac-table dc-prediction = {
       }
       loop (k + run + 1);
     }
-    entry : u16 = ac-table.lookup[Jpeg/Bits/peek reader 9];
+    entry : u16 = ac-table.huffman.lookup[Jpeg/Bits/peek reader 9];
     symbol : u8 = if entry != 0 {
-      Jpeg/Bits/skip (mut reader) (cast! u8 (entry >> 8));
+      Jpeg/Bits/skip (mut reader) (cast% u8 (entry >> 8));
       cast% u8 entry
     } else {
-      Jpeg/Huffman/decode-symbol (mut reader) ac-table
+      Jpeg/Huffman/decode-symbol (mut reader) ac-table.huffman
     };
     if symbol == 0x00 {
       #done;
@@ -689,20 +761,20 @@ Jpeg/decode-eighth {m} jpeg colors bytes planes rgb = {
         horizontal : i64 = cast i64 (component.sampling >> 4);
         vertical : i64 = cast i64 (component.sampling & 0xF);
         dc-table-id : i64 = cast i64 scan-component.dc-table-id;
-        ac-table-id : i64 = 2 + cast i64 scan-component.ac-table-id;
+        ac-table-id : i64 = cast i64 scan-component.ac-table-id;
         dc-quant : i64 = cast i64 jpeg.quant-tables[cast i64 component.quant-table][0];
         plane-width : i64 = units-across * horizontal;
-        for (0i64 ..< (horizontal * vertical)) \i = {
-          Jpeg/read-dc bytes (mut reader) jpeg.huffman-tables[dc-table-id] jpeg.huffman-tables[ac-table-id] (mut dc-predictions[c]);
-          // The average, rounded to the nearest and kept in 0 to 255; the same as `Jpeg/clamp-byte` of the float.
-          sample : i64 = (((dc-predictions[c] * dc-quant) + 4) >> 3) + 128;
-          row : i64 = (unit-row * vertical) + (i / horizontal);
-          column : i64 = (unit-column * horizontal) + (i % horizontal);
-          set planes[c][(row * plane-width) + column] = when {
-            sample < 0 = 0;
-            sample > 255 = 255;
-            else cast! u8 sample;
-          };
+        for (0i64 ..< vertical) \v = {
+          for (0i64 ..< horizontal) \h = {
+            Jpeg/decode-block-eighth bytes (mut reader) jpeg.dc-tables[dc-table-id] jpeg.ac-tables[ac-table-id] (mut dc-predictions[c]);
+            // The average, rounded to the nearest and kept in 0 to 255; the same as `Jpeg/clamp-byte` of the float.
+            sample : i64 = (((dc-predictions[c] * dc-quant) + 4) >> 3) + 128;
+            set planes[c][(((unit-row * vertical) + v) * plane-width) + ((unit-column * horizontal) + h)] = when {
+              sample < 0 = 0;
+              sample > 255 = 255;
+              else cast% u8 sample;
+            };
+          }
         }
       }
     }
@@ -739,23 +811,25 @@ Jpeg/decode-quarter {m} jpeg colors bytes planes rgb = {
         horizontal : i64 = cast i64 (component.sampling >> 4);
         vertical : i64 = cast i64 (component.sampling & 0xF);
         dc-table-id : i64 = cast i64 scan-component.dc-table-id;
-        ac-table-id : i64 = 2 + cast i64 scan-component.ac-table-id;
+        ac-table-id : i64 = cast i64 scan-component.ac-table-id;
         quant-table-id : i64 = cast i64 component.quant-table;
         plane-width : i64 = units-across * horizontal * 2;
-        for (0i64 ..< (horizontal * vertical)) \i = {
-          set natural[1] = 0.0;
-          set natural[8] = 0.0;
-          set natural[9] = 0.0;
-          Jpeg/decode-block-quarter bytes (mut reader) jpeg.huffman-tables[dc-table-id] jpeg.huffman-tables[ac-table-id] jpeg.quant-tables[quant-table-id] (mut dc-predictions[c]) (mut natural);
-          for (0i64 ..< 2) \y = {
-            for (0i64 ..< 2) \x = {
-              row : i64 = (((unit-row * vertical) + (i / horizontal)) * 2) + y;
-              column : i64 = (((unit-column * horizontal) + (i % horizontal)) * 2) + x;
-              // The block's lowest horizontal and vertical frequencies, added or taken away.
-              horizontal-sign : f32 = if x == 0 { 1.0 } else { -1.0 };
-              vertical-sign : f32 = if y == 0 { 1.0 } else { -1.0 };
-              value : f32 = ((natural[0] + (horizontal-sign * natural[1])) + (vertical-sign * natural[8])) + ((horizontal-sign * vertical-sign) * natural[9]);
-              set planes[c][(row * plane-width) + column] = Jpeg/clamp-byte ((value * 0.125) + 128.0);
+        for (0i64 ..< vertical) \block-row = {
+          for (0i64 ..< horizontal) \block-column = {
+            set natural[1] = 0.0;
+            set natural[8] = 0.0;
+            set natural[9] = 0.0;
+            Jpeg/decode-block-quarter bytes (mut reader) jpeg.dc-tables[dc-table-id] jpeg.ac-tables[ac-table-id] jpeg.quant-tables[quant-table-id] (mut dc-predictions[c]) (mut natural);
+            for (0i64 ..< 2) \y = {
+              for (0i64 ..< 2) \x = {
+                row : i64 = (((unit-row * vertical) + block-row) * 2) + y;
+                column : i64 = (((unit-column * horizontal) + block-column) * 2) + x;
+                // The block's lowest horizontal and vertical frequencies, added or taken away.
+                horizontal-sign : f32 = if x == 0 { 1.0 } else { -1.0 };
+                vertical-sign : f32 = if y == 0 { 1.0 } else { -1.0 };
+                value : f32 = ((natural[0] + (horizontal-sign * natural[1])) + (vertical-sign * natural[8])) + ((horizontal-sign * vertical-sign) * natural[9]);
+                set planes[c][(row * plane-width) + column] = Jpeg/clamp-byte ((value * 0.125) + 128.0);
+              }
             }
           }
         }
@@ -903,6 +977,16 @@ Jpeg/to-rgb jpeg colors planes rgb first-row end-row = {
   }
 }
 
+// Takes the table's counts and symbols from the 16 + `symbol-count` bytes after `table-pos`, the start of the DHT table.
+Jpeg/Huffman/read : {n : i64}. mut Jpeg/Huffman, array u8 n, i64, i64 -> unit;
+Jpeg/Huffman/read table bytes table-pos symbol-count = {
+  set table.counts = bytes[(table-pos + 1) for 16];
+  for (0 ..< symbol-count) \k = {
+    set table.symbols[k] = bytes[table-pos + 17 + k];
+  }
+  Jpeg/Huffman/build-lookup (mut table);
+}
+
 // A code of `length` bits is the start of 2^(9 - length) of the possible 9 bits, and each of them gets its length and symbol.
 Jpeg/Huffman/build-lookup : mut Jpeg/Huffman -> unit;
 Jpeg/Huffman/build-lookup table = {
@@ -927,21 +1011,31 @@ Jpeg/Huffman/build-lookup table = {
 
 // How far a symbol in `fast` moves the position: its run and 1, or 16 for 16 zeros; and 0 for the end of the block, which is
 // the 1 << 10 flag.
-Jpeg/Huffman/fast-advance : u32 -> u16;
-Jpeg/Huffman/fast-advance fast = {
-  run : u16 = cast! u16 ((fast >> 8) & 0xFF);
-  value : i64 = cast i64 (fast >> 16) - 256;
-  when {
-    value != 0 = (run + 1) << 4;
-    run != 0 = 0x100;
-    else 0x400;
+// What reading past the first symbol in `window`, the next 12 bits, takes: its bits including the extra ones (low 4 bits)
+// and the positions it advances (next 6 bits), or 1 << 10 if it ends the block; 0 if the code and its extra bits do not
+// fit in the 12 bits, or it is not a coefficient, the end of the block (00) or 16 zeros (F0).
+Jpeg/Huffman/symbol-step : Jpeg/Ac-table, i64 -> u16;
+Jpeg/Huffman/symbol-step table window = {
+  entry : u16 = table.huffman.lookup[window >> 3];
+  length : u16 = entry >> 8;
+  symbol : u16 = entry & 0xFF;
+  size : u16 = symbol & 0xF;
+  if (entry != 0) && ((size != 0) || (symbol == 0x00) || (symbol == 0xF0)) && ((length + size) <= 12) {
+    advance : u16 = when {
+      symbol == 0x00 = 0x400;
+      symbol == 0xF0 = 0x100;
+      else ((symbol >> 4) + 1) << 4;
+    };
+    (length + size) | advance
+  } else {
+    0
   }
 }
 
-Jpeg/Huffman/build-dc-fast : mut Jpeg/Huffman -> unit;
+Jpeg/Huffman/build-dc-fast : mut Jpeg/Dc-table -> unit;
 Jpeg/Huffman/build-dc-fast table = {
   for (0i64 ..< 4096) \i = {
-    entry : u16 = table.lookup[i >> 3];
+    entry : u16 = table.huffman.lookup[i >> 3];
     length : u8 = cast% u8 (entry >> 8);
     size : u8 = cast% u8 entry;
     if (entry != 0) && (size <= 11) && ((length + size) <= 12) {
@@ -952,27 +1046,24 @@ Jpeg/Huffman/build-dc-fast table = {
         (extra >> (size - 1)) == 1 = extra;
         else extra - ((1i64 << size) - 1);
       };
-      set table.dc-fast[i] = cast! u16 (((difference + 2048) << 4) | cast i64 (length + size));
+      set table.fast[i] = cast! u16 (((difference + 2048) << 4) | cast i64 (length + size));
     }
   }
 }
 
-Jpeg/Huffman/build-skip : mut Jpeg/Huffman -> unit;
+Jpeg/Huffman/build-skip : mut Jpeg/Ac-table -> unit;
 Jpeg/Huffman/build-skip table = {
   for (0i64 ..< 4096) \i = {
-    first : u32 = table.fast[i >> 3];
+    first : u16 = Jpeg/Huffman/symbol-step table i;
     if first != 0 {
-      first-bits : u16 = cast! u16 (first & 0xFF);
-      first-step : u16 = Jpeg/Huffman/fast-advance first;
-      mut entry : u16 = first-bits | first-step;
+      first-bits : u16 = first & 0xF;
+      mut entry : u16 = first;
       // A second symbol only counts if all of it is inside the 12 bits.
-      if (first-step & 0x400) == 0 {
-        rest : i64 = (i << cast! u8 first-bits) & 0xFFF;
-        second : u32 = table.fast[rest >> 3];
-        second-bits : u16 = cast! u16 (second & 0xFF);
+      if (first & 0x400) == 0 {
+        second : u16 = Jpeg/Huffman/symbol-step table ((i << cast% u8 first-bits) & 0xFFF);
+        second-bits : u16 = second & 0xF;
         if (second != 0) && ((first-bits + second-bits) <= 12) {
-          second-step : u16 = Jpeg/Huffman/fast-advance second;
-          set entry = (first-bits + second-bits) | (((first-step & 0x3F0) + (second-step & 0x3F0)) | (second-step & 0x400));
+          set entry = (first-bits + second-bits) | (((first & 0x3F0) + (second & 0x3F0)) | (second & 0x400));
         }
       }
       set table.skip[i] = entry;
@@ -980,10 +1071,10 @@ Jpeg/Huffman/build-skip table = {
   }
 }
 
-Jpeg/Huffman/build-fast : mut Jpeg/Huffman -> unit;
+Jpeg/Huffman/build-fast : mut Jpeg/Ac-table -> unit;
 Jpeg/Huffman/build-fast table = {
   for (0i64 ..< 512) \i = {
-    entry : u16 = table.lookup[i];
+    entry : u16 = table.huffman.lookup[i];
     length : u8 = cast% u8 (entry >> 8);
     symbol : u8 = cast% u8 entry;
     size : u8 = symbol & 0xF;
@@ -1015,7 +1106,7 @@ Jpeg/Huffman/decode-symbol reader table = {
 
   entry : u16 = table.lookup[Jpeg/Bits/peek reader 9];
   if entry != 0 {
-    Jpeg/Bits/skip (mut reader) (cast! u8 (entry >> 8));
+    Jpeg/Bits/skip (mut reader) (cast% u8 (entry >> 8));
     #done (cast% u8 entry);
   }
 
@@ -1084,6 +1175,15 @@ libc/readdir directory = extern readdir$INODE64 directory;
 
 libc/closedir : u64 -> i32 ! IO;
 libc/closedir directory = extern closedir directory;
+
+libc/open : {n : i64}. array u8 n, i32 -> i32 ! IO;
+libc/open path flags = extern open path flags ...;
+
+libc/pread : {n : i64}. i32, mut array u8 n, i64, i64 -> i64 ! IO;
+libc/pread {n} fd into count offset = extern pread fd into count offset;
+
+libc/close : i32 -> i32 ! IO;
+libc/close fd = extern close fd;
 
 libc/read-memory : {n : i64}. mut array u8 n, u64, i64 -> u64 ! IO;
 libc/read-memory into from count = extern memcpy into from count;
@@ -1225,10 +1325,117 @@ Rgb/ensure rgb needed = {
 }
 
 // `shrink` 1 decodes the whole picture, 4 a quarter as wide and tall and 8 an eighth (see `Jpeg/decode-eighth` and `Jpeg/decode-quarter`).
-load-photo : {k : i64, r : i64}. array u8 k, i64, mut varray u8 16_777_216, mut array (array u8 131_072) 3, mut array (array u8 2_097_152) 3, mut varray u8 r -> ?(Failed | Ok (width : i64, height : i64, decode-ns : u64)) ! IO;
-load-photo path shrink image-buf planes small-planes rgb = {
-  #done : ?(Failed | Ok (width : i64, height : i64, decode-ns : u64)) -> ?(Failed | Ok (width : i64, height : i64, decode-ns : u64));
+// Decodes `preview`, a JPEG that came with a photo `photo-width` wide, if this decoder can read it and it is bigger than an
+// eighth of the photo. `None` if not; `rgb` may have been grown anyway.
+Jpeg/decode-preview : {k : i64, r : i64}. array u8 k, i64, mut array (array u8 131_072) 3, mut varray u8 r -> ?(None | Ok (width : i64, height : i64)) ! IO;
+Jpeg/decode-preview preview photo-width planes rgb = {
+  #done : ?(None | Ok (width : i64, height : i64)) -> ?(None | Ok (width : i64, height : i64));
   #done x = x;
+
+  Ok jpeg = Jpeg/Header/parse preview else switch {
+    Bad = {
+      #done ?/None;
+    }
+    Unsupported = {
+      #done ?/None;
+    }
+  }
+  if (cast i64 jpeg.width) <= ((photo-width + 7) / 8) {
+    #done ?/None;
+  }
+  Ok colors = Jpeg/colors jpeg 8 else switch {
+    TooWide = {
+      #done ?/None;
+    }
+  }
+  Rgb/ensure (mut rgb) (colors.width * (cast i64 jpeg.height) * 3);
+  Done = Jpeg/decode jpeg colors preview (mut planes) (mut rgb) else switch {
+    TooBig = {
+      #done ?/None;
+    }
+  }
+  ?/Ok (width = cast i64 jpeg.width, height = cast i64 jpeg.height)
+}
+
+// Reads the start of the file `fd` into `head` to find the photo's width and where its preview is, then the preview into
+// `tail`: its size and the photo's width, or `None` if the file lists no preview, or it does not fit in `tail`.
+Jpeg/preview-span : i32, mut array u8 131_072, mut array u8 2_097_152 -> ?(None | Ok (size : i64, photo-width : i64)) ! IO;
+Jpeg/preview-span fd head tail = {
+  #done : ?(None | Ok (size : i64, photo-width : i64)) -> ?(None | Ok (size : i64, photo-width : i64));
+  #done x = x;
+
+  got : i64 = libc/pread fd (mut head) 131_072 0;
+  if got <= 0 {
+    #done ?/None;
+  }
+  start : {m : i64}. array u8 m = head[0 ..< got];
+  Ok photo = Jpeg/Header/parse start else switch {
+    Bad = {
+      #done ?/None;
+    }
+    Unsupported = {
+      #done ?/None;
+    }
+  }
+  Ok found = Jpeg/Mpf/second-image start else switch {
+    None = {
+      #done ?/None;
+    }
+  }
+  if found.size > 2_097_152 {
+    #done ?/None;
+  }
+  if libc/pread fd (mut tail) found.size found.start != found.size {
+    #done ?/None;
+  }
+  ?/Ok (size = found.size, photo-width = cast i64 photo.width)
+}
+
+// Decodes the preview of the photo in the file at `path` without reading the rest of the file. `None` if there is nothing
+// usable, and then `rgb` may have been grown.
+load-preview : {k : i64, r : i64}. array u8 k, mut array u8 131_072, mut array u8 2_097_152, mut array (array u8 131_072) 3, mut varray u8 r -> ?(None | Ok (width : i64, height : i64, decode-ns : u64)) ! IO;
+load-preview path head tail planes rgb = {
+  mut path-zero : varray u8 4096 = varray/empty();
+  varray/append! (mut path-zero) path;
+  varray/push! (mut path-zero) 0;
+  fd : i32 = libc/open path-zero[0 ..] 0;
+  if fd < 0 {
+    ?/None
+  } else {
+    span : ?(None | Ok (size : i64, photo-width : i64)) = Jpeg/preview-span fd (mut head) (mut tail);
+    _ = libc/close fd;
+    switch span {
+      None = {
+        ?/None
+      }
+      Ok found = {
+        decode-start : u64 = now();
+        switch Jpeg/decode-preview tail[0 ..< found.size] found.photo-width (mut planes) (mut rgb) {
+          None = {
+            ?/None
+          }
+          Ok decoded = {
+            ?/Ok (width = decoded.width, height = decoded.height, decode-ns = now() - decode-start)
+          }
+        }
+      }
+    }
+  }
+}
+
+load-photo : {k : i64, r : i64}. array u8 k, i64, mut varray u8 16_777_216, mut array (array u8 131_072) 3, mut array (array u8 2_097_152) 3, mut varray u8 r, mut array u8 131_072, mut array u8 2_097_152, bool -> ?(Failed | Ok (width : i64, height : i64, decode-ns : u64, preview : bool)) ! IO;
+load-photo path shrink image-buf planes small-planes rgb head tail allow-preview = {
+  #done : ?(Failed | Ok (width : i64, height : i64, decode-ns : u64, preview : bool)) -> ?(Failed | Ok (width : i64, height : i64, decode-ns : u64, preview : bool));
+  #done x = x;
+
+  if (shrink == 8) && allow-preview {
+    switch load-preview path (mut head) (mut tail) (mut planes) (mut rgb) {
+      None = {}
+      Ok preview = {
+        #done (?/Ok (width = preview.width, height = preview.height, decode-ns = preview.decode-ns, preview = true));
+      }
+    }
+  }
 
   varray/clear (mut image-buf);
   file/read-all! path (mut image-buf);
@@ -1258,7 +1465,7 @@ load-photo path shrink image-buf planes small-planes rgb = {
         #done ?/Failed;
       }
     }
-    #done (?/Ok (width = colors.width, height = ((cast i64 jpeg.height) + (shrink - 1)) / shrink, decode-ns = now() - decode-start));
+    #done (?/Ok (width = colors.width, height = ((cast i64 jpeg.height) + (shrink - 1)) / shrink, decode-ns = now() - decode-start, preview = false));
   }
   decode-start : u64 = now();
   Done = Jpeg/decode jpeg colors image-buf[0 ..] (mut planes) (mut rgb) else switch {
@@ -1267,7 +1474,7 @@ load-photo path shrink image-buf planes small-planes rgb = {
       #done ?/Failed;
     }
   }
-  ?/Ok (width = cast i64 jpeg.width, height = cast i64 jpeg.height, decode-ns = now() - decode-start)
+  ?/Ok (width = cast i64 jpeg.width, height = cast i64 jpeg.height, decode-ns = now() - decode-start, preview = false)
 }
 
 write-ppm : {r : i64}. i64, i64, array u8 r -> unit ! IO;
@@ -1276,11 +1483,12 @@ write-ppm width height rgb = {
   write-piece rgb[0 ..< ((width * height) * 3)];
 }
 
-log-photo : {n : i64}. array u8 n, i64, u64, u64 -> unit ! IO;
-log-photo path shrink decode-ns present-ns = {
+log-photo : {n : i64}. array u8 n, i64, bool, u64, u64 -> unit ! IO;
+log-photo path shrink preview decode-ns present-ns = {
   write-piece "decoded ";
   write-piece path;
   when {
+    preview = write-piece " (preview)";
     shrink == 8 = write-piece " (1/8)";
     shrink == 4 = write-piece " (1/4)";
     else write-piece " (full)";
@@ -1350,6 +1558,9 @@ main _ = {
   // One row of units of each plane: up to 8192 samples wide (what `Jpeg/colors` accepts), 16 rows tall.
   mut planes : array (array u8 131_072) 3 = array/repeat (array/repeat 0);
   mut small-planes : array (array u8 2_097_152) 3 = array/repeat (array/repeat 0);
+  // The start of a file, and the preview from the end of it, for `load-preview`.
+  mut head : array u8 131_072 = array/repeat 0;
+  mut tail : array u8 2_097_152 = array/repeat 0;
   // Not filled with zeros: `load-photo` adds the zeros it needs, so a small picture does not pay for a big one.
   mut rgb : varray u8 73_400_320 = varray/empty();
   // How much smaller than the photo the picture is, in each direction: 1 is the whole photo.
@@ -1358,12 +1569,21 @@ main _ = {
     "bench8" = 8;
     "ppm4" = 4;
     "bench4" = 4;
+    "ppm-preview" = 8;
+    "bench-preview" = 8;
     "" = 8;
     else 1;
   };
+  // Only the window and the modes named for it use the photo's preview; the others test the decoders.
+  allow-preview : bool = switch mode {
+    "" = true;
+    "ppm-preview" = true;
+    "bench-preview" = true;
+    else false;
+  };
 
   set-photo-path filename names photos[0] in-directory (mut path);
-  Ok first = load-photo path[0 ..] shrink (mut image-buf) (mut planes) (mut small-planes) (mut rgb) else switch {
+  Ok first = load-photo path[0 ..] shrink (mut image-buf) (mut planes) (mut small-planes) (mut rgb) (mut head) (mut tail) allow-preview else switch {
     Failed = {
       #exit-failure;
     }
@@ -1373,6 +1593,7 @@ main _ = {
     "ppm" = write-ppm first.width first.height rgb[0 ..];
     "ppm8" = write-ppm first.width first.height rgb[0 ..];
     "ppm4" = write-ppm first.width first.height rgb[0 ..];
+    "ppm-preview" = write-ppm first.width first.height rgb[0 ..];
     "bench" = {
       show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
     }
@@ -1382,11 +1603,14 @@ main _ = {
     "bench4" = {
       show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
     }
+    "bench-preview" = {
+      show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
+    }
     "" = {
       plat/open-window 800 600 "phpto\u{0}";
       present-start : u64 = now();
       plat/present rgb[0 ..] (cast! i32 first.width) (cast! i32 first.height);
-      log-photo path[0 ..] shrink first.decode-ns (now() - present-start);
+      log-photo path[0 ..] shrink first.preview first.decode-ns (now() - present-start);
 
       mut event : array i32 4 = array/repeat 0;
       loop 0i64 shrink \index current-shrink = {
@@ -1411,14 +1635,14 @@ main _ = {
             else 8;
           };
           set-photo-path filename names photos[next] in-directory (mut path);
-          Ok shown = load-photo path[0 ..] next-shrink (mut image-buf) (mut planes) (mut small-planes) (mut rgb) else switch {
+          Ok shown = load-photo path[0 ..] next-shrink (mut image-buf) (mut planes) (mut small-planes) (mut rgb) (mut head) (mut tail) allow-preview else switch {
             Failed = {
               #exit-failure;
             }
           }
           next-present-start : u64 = now();
           plat/present rgb[0 ..] (cast! i32 shown.width) (cast! i32 shown.height);
-          log-photo path[0 ..] next-shrink shown.decode-ns (now() - next-present-start);
+          log-photo path[0 ..] next-shrink shown.preview shown.decode-ns (now() - next-present-start);
           loop next next-shrink;
         }
         if (kind != 6) && ((kind != 1) || (key != 3)) {
