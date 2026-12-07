@@ -1282,19 +1282,6 @@ sort-photos names photos = {
   }
 }
 
-// Fills `path` with the path of photo number `index`: its name inside the directory `dir`, or `dir` itself when it is
-// the photo.
-set-photo-path : {n : i64, m : i64}. array u8 n, array u8 m, (start : i64, len : i64), bool -> ?(TooLong | Ok file/name);
-set-photo-path dir names name in-directory = {
-  mut path : varray u8 4096 = varray/empty();
-  varray/append! (mut path) dir;
-  if in-directory {
-    varray/push! (mut path) 47;
-    varray/append! (mut path) names[name.start ..< (name.start + name.len)];
-  }
-  file/name/from-bytes path[0 ..]
-}
-
 // Makes `rgb` at least `needed` bytes long, in steps of a mebibyte of zeros.
 // Grows `plane` with zeros to at least `needed` bytes, a chunk at a time so that a small picture keeps its plane small.
 Plane/ensure : {m : i64}. mut varray u8 m, i64 -> unit;
@@ -1332,7 +1319,9 @@ Photo/Error : type {
   | CantOpen
   | CantRead
   | FileTooBig
+  | NoPhotos
   | NoPreview
+  | PathTooLong
   | TooBig
   | TooWide
   | Unsupported
@@ -1345,14 +1334,16 @@ Photo/Error/write reason = {
     CantOpen = err-piece "can't open\n";
     CantRead = err-piece "can't read\n";
     FileTooBig = err-piece "file too big\n";
+    NoPhotos = err-piece "no jpegs in directory\n";
     NoPreview = err-piece "no preview\n";
+    PathTooLong = err-piece "path too long\n";
     TooBig = err-piece "too big\n";
     TooWide = err-piece "too wide\n";
     Unsupported = err-piece "unsupported\n";
   }
 }
 
-// The memory that loading a photo works in, kept between photos so that none of it is allocated again.
+// Memory that loading a photo uses, kept between photos.
 Photo/Scratch : type = data (
   // The bytes of the file being read, or of the preview in it.
   image-buf : varray u8 16_777_216,
@@ -1360,7 +1351,7 @@ Photo/Scratch : type = data (
   planes : array (varray u8 2_097_152) 3,
 );
 
-// A photo, as it is in `rgb`.
+// A rendered photo.
 Photo/Picture : type = data (
   width : i64,
   height : i64,
@@ -1368,8 +1359,7 @@ Photo/Picture : type = data (
   decode-ns : u64,
 );
 
-// How much of a photo to decode. `Preview` is the picture that came with the photo in its file, which is not a lower
-// quality of the photo but a second JPEG, and not every photo has one.
+// `Preview` is the second JPEG in the file, which not every photo has.
 Photo/Quality : type {
   | Preview
   | Eighth
@@ -1377,8 +1367,7 @@ Photo/Quality : type {
   | Full
 }
 
-// How much smaller than the picture to render the JPEG is, in each direction: 1 is the whole of it. A preview is
-// rendered whole.
+// How much smaller than the JPEG to render it, in each direction.
 Photo/Quality/shrink : Photo/Quality -> i64;
 Photo/Quality/shrink quality = {
   switch quality {
@@ -1389,7 +1378,7 @@ Photo/Quality/shrink quality = {
   }
 }
 
-// What the space key goes to from this quality.
+// What space goes to.
 Photo/Quality/next : Photo/Quality -> Photo/Quality;
 Photo/Quality/next quality = {
   switch quality {
@@ -1400,7 +1389,7 @@ Photo/Quality/next quality = {
   }
 }
 
-// Turns the JPEG `bytes`, whose header is `jpeg`, into pixels in `rgb`, at 1/`shrink` of its size: 8, 4 or 1.
+// Renders the JPEG `bytes` into `rgb` at 1/`shrink` of its size: 8, 4 or 1.
 Jpeg/render : {n : i64, m : i64, r : i64}. Jpeg/Header, array u8 n, i64, mut array (varray u8 m) 3, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/Picture) ! IO + Timer;
 Jpeg/render jpeg bytes shrink planes rgb = {
   #done : ?(Failed Photo/Error | Ok Photo/Picture) -> ?(Failed Photo/Error | Ok Photo/Picture);
@@ -1423,55 +1412,44 @@ Jpeg/render jpeg bytes shrink planes rgb = {
   ?/Ok (Photo/Picture (width = colors.width, height, decode-ns = Timer/stop()))
 }
 
-// Replaces what `bytes` holds with the whole of the file. The least width the JPEG has to have to be worth rendering:
-// any.
-photo/read-whole : {n : i64}. file/num, mut varray u8 n -> ?(Failed Photo/Error | Ok i64) ! IO;
+// Fills `bytes` with the whole file.
+photo/read-whole : {n : i64}. file/num, mut varray u8 n -> ?(Failed Photo/Error | Ok) ! IO;
 photo/read-whole file bytes = {
   varray/clear (mut bytes);
   switch file/read file (mut bytes) {
-    Ok = ?/Ok 0;
+    Ok = ?/Ok;
     Err = ?/Failed Photo/Error/CantRead;
     TooBig = ?/Failed Photo/Error/FileTooBig;
   }
 }
 
-// Replaces what `bytes` holds with the photo's preview, the second image in the list of images at the start of the file,
-// or `NoPreview` if there is none or it is too big to be worth it. The least width the preview has to have to be worth
-// rendering: an eighth of the photo's, which is what the photo itself gives at 1/8.
-photo/read-preview : {n : i64}. file/num, mut varray u8 n -> ?(Failed Photo/Error | Ok i64) ! IO;
+// Fills `bytes` with the second image of the file's image list, which is the camera's preview.
+photo/read-preview : {n : i64}. file/num, mut varray u8 n -> ?(Failed Photo/Error | Ok) ! IO;
 photo/read-preview file bytes = {
-  #done : ?(Failed Photo/Error | Ok i64) -> ?(Failed Photo/Error | Ok i64);
+  #done : ?(Failed Photo/Error | Ok) -> ?(Failed Photo/Error | Ok);
   #done x = x;
 
-  // The start of the file has the photo's header and the list of images.
+  // The image list is in the first few KB.
   varray/clear (mut bytes);
   Ok _ = file/read-range file (offset = 0, count = 131_072) (mut bytes) else switch {
     Err = #done (?/Failed Photo/Error/CantRead);
     TooBig = #done (?/Failed Photo/Error/FileTooBig);
   }
-  Ok photo = Jpeg/Header/parse bytes[0 ..] else switch {
-    Bad = #done (?/Failed Photo/Error/Bad);
-    Unsupported = #done (?/Failed Photo/Error/Unsupported);
-  }
   Ok found = Jpeg/Mpf/second-image bytes[0 ..] else switch {
     None = #done (?/Failed Photo/Error/NoPreview);
   }
-  if found.size > 524_288 {
-    #done (?/Failed Photo/Error/NoPreview);
-  }
   varray/clear (mut bytes);
-  Ok num-bytes = file/read-range file (offset = found.start, count = found.size) (mut bytes) else switch {
+  Ok size = file/read-range file (offset = found.start, count = found.size) (mut bytes) else switch {
     Err = #done (?/Failed Photo/Error/CantRead);
     TooBig = #done (?/Failed Photo/Error/FileTooBig);
   }
-  // The file ends before the list of images says it does.
-  if num-bytes != found.size {
+  if size != found.size {
     #done (?/Failed Photo/Error/NoPreview);
   }
-  ?/Ok ((cast i64 photo.width + 7) / 8)
+  ?/Ok
 }
 
-// Loads the photo in the file `filename` into `rgb`, at exactly `quality`.
+// Loads the photo in the file `filename` into `rgb` at `quality`.
 load-photo : {r : i64}. file/name, Photo/Quality, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/Picture) ! IO + Timer;
 load-photo filename quality scratch rgb = {
   #done : ?(Failed Photo/Error | Ok Photo/Picture) -> ?(Failed Photo/Error | Ok Photo/Picture);
@@ -1482,48 +1460,161 @@ load-photo filename quality scratch rgb = {
   }
   defer file/close file;
 
-  // The JPEG to render, in `image-buf`: the whole file, or the preview in it.
-  read : ?(Failed Photo/Error | Ok i64) = switch quality {
-    Preview = photo/read-preview file (mut scratch.image-buf);
-    Eighth = photo/read-whole file (mut scratch.image-buf);
-    Quarter = photo/read-whole file (mut scratch.image-buf);
-    Full = photo/read-whole file (mut scratch.image-buf);
-  };
-  Ok least-width = read else switch {
+  Ok = (if quality == Photo/Quality/Preview {
+    photo/read-preview file (mut scratch.image-buf)
+  } else {
+    photo/read-whole file (mut scratch.image-buf)
+  }) else switch {
     Failed reason = #done (?/Failed reason);
   }
-
   Ok jpeg = Jpeg/Header/parse scratch.image-buf[0 ..] else switch {
     Bad = #done (?/Failed Photo/Error/Bad);
     Unsupported = #done (?/Failed Photo/Error/Unsupported);
   }
-  if cast i64 jpeg.width <= least-width {
-    #done (?/Failed Photo/Error/NoPreview);
-  }
   Jpeg/render jpeg scratch.image-buf[0 ..] (Photo/Quality/shrink quality) (mut scratch.planes) (mut rgb)
 }
 
-// Loads the photo in the file `name` at `quality`, shows it in the window and logs how long that took. If a `Preview`
-// can't be loaded, the photo shows at `Eighth` instead, which the result says.
+// Loads and shows the photo and logs the times. A preview that can't be loaded shows the photo at `Eighth`; the result
+// says which quality was shown.
 show-photo : {r : i64}. file/name, Photo/Quality, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/Quality) ! IO + Timer + Console;
 show-photo name quality scratch rgb = {
   #done : ?(Failed Photo/Error | Ok Photo/Quality) -> ?(Failed Photo/Error | Ok Photo/Quality);
   #done x = x;
 
-  switch load-photo name quality (mut scratch) (mut rgb) {
-    Failed reason = {
-      if quality == Photo/Quality/Preview {
-        #done (show-photo name Photo/Quality/Eighth (mut scratch) (mut rgb));
-      }
-      ?/Failed reason
+  Ok loaded = load-photo name quality (mut scratch) (mut rgb) else Failed reason = {
+    if quality == Photo/Quality/Preview {
+      #done (show-photo name Photo/Quality/Eighth (mut scratch) (mut rgb));
     }
-    Ok loaded = {
-      Timer/start();
-      plat/present rgb[0 ..] (cast! i32 loaded.width) (cast! i32 loaded.height);
-      log-photo name.data[0 ..] quality loaded.decode-ns (Timer/stop());
-      ?/Ok quality
+    #done (?/Failed reason);
+  }
+  Timer/start();
+  plat/present rgb[0 ..] (cast! i32 loaded.width) (cast! i32 loaded.height);
+  log-photo name.data[0 ..] quality loaded.decode-ns Timer/stop();
+  ?/Ok quality
+}
+
+// The photos to look through: the JPEGs in a directory, in order, or the one file named.
+Photo/List : type = data (
+  // What was named: the directory, or the file.
+  named : varray u8 4096,
+  // The names of the files in the directory, each followed by a 0.
+  names : varray u8 1_048_576,
+  // Each photo's name, as its place in `names`, in order. The file named has an empty one.
+  photos : varray (start : i64, len : i64) 16_384,
+  in-directory : bool,
+);
+
+Photo/List/read : {n : i64}. array u8 n -> ?(Failed Photo/Error | Ok Photo/List) ! IO;
+Photo/List/read {n} filename = {
+  #done : ?(Failed Photo/Error | Ok Photo/List) -> ?(Failed Photo/Error | Ok Photo/List);
+  #done x = x;
+
+  if n > 4096 {
+    #done (?/Failed Photo/Error/PathTooLong);
+  }
+  mut named : varray u8 4096 = varray/empty();
+  varray/append! (mut named) filename;
+
+  mut names : varray u8 1_048_576 = varray/empty();
+  names-len : i64 = plat/list-dir filename (mut names);
+  in-directory : bool = names-len >= 0;
+
+  mut photos : varray (start : i64, len : i64) 16_384 = varray/empty();
+  if in-directory {
+    loop 0i64 \start = {
+      if start < names-len {
+        len : i64 = {
+          loop start \end = {
+            if names[end] == 0 {
+              end - start
+            } else {
+              loop (end + 1);
+            }
+          }
+        };
+        if is-jpeg-name names[start ..< (start + len)] {
+          varray/push! (mut photos) (start, len);
+        }
+        loop (start + len + 1);
+      }
+    }
+  } else {
+    varray/push! (mut photos) (start = 0, len = 0);
+  }
+  if varray/len photos == 0 {
+    #done (?/Failed Photo/Error/NoPhotos);
+  }
+  sort-photos names[0 ..] (mut photos);
+  ?/Ok (Photo/List (named, names, photos, in-directory))
+}
+
+Photo/List/count : Photo/List -> i64;
+Photo/List/count list = varray/len list.photos;
+
+// The name of the file of photo `index`.
+Photo/List/path : Photo/List, i64 -> ?(Failed Photo/Error | Ok file/name);
+Photo/List/path list index = {
+  mut path : varray u8 4096 = varray/empty();
+  varray/append! (mut path) list.named[0 ..];
+  if list.in-directory {
+    name : (start : i64, len : i64) = list.photos[index];
+    varray/push! (mut path) 47;
+    varray/append! (mut path) list.names[name.start ..< (name.start + name.len)];
+  }
+  switch file/name/from-bytes path[0 ..] {
+    Ok name = ?/Ok name;
+    TooLong = ?/Failed Photo/Error/PathTooLong;
+  }
+}
+
+// Opens the window on the first of `list` and looks through it: the arrow keys go to the next and the previous photo,
+// space to the next quality of the one shown, and escape ends it.
+browse : {r : i64}. Photo/List, Photo/Quality, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok) ! IO + Timer + Console;
+browse list quality scratch rgb = {
+  #done : ?(Failed Photo/Error | Ok) -> ?(Failed Photo/Error | Ok);
+  #done x = x;
+
+  count : i64 = Photo/List/count list;
+  plat/open-window 800 600 "phpto\u{0}";
+  Ok first-name = Photo/List/path list 0 else switch {
+    Failed reason = #done (?/Failed reason);
+  }
+  Ok _ = show-photo first-name quality (mut scratch) (mut rgb) else switch {
+    Failed reason = #done (?/Failed reason);
+  }
+
+  mut event : array i32 4 = array/repeat 0;
+  loop 0i64 quality \index current-quality = {
+    got : i32 = plat/poll-event (mut event);
+    if got == 0 {
+      _ = libc/usleep 10_000;
+      loop index current-quality;
+    }
+    kind : i32 = event[0];
+    key : i32 = event[1];
+    if (kind == 1) && ((key == 1)
+      || (key == 2)
+      || (key == 4)) {
+      next : i64 = when {
+        key == 1 = ((index + count) - 1) % count;
+        key == 2 = (index + 1) % count;
+        else index;
+      };
+      // Space goes from the preview to a quarter to the whole photo and back.
+      next-quality : Photo/Quality = if key == 4 { Photo/Quality/next current-quality } else { current-quality };
+      Ok next-name = Photo/List/path list next else switch {
+        Failed reason = #done (?/Failed reason);
+      }
+      Ok _ = show-photo next-name next-quality (mut scratch) (mut rgb) else switch {
+        Failed reason = #done (?/Failed reason);
+      }
+      loop next next-quality;
+    }
+    if (kind != 6) && ((kind != 1) || (key != 3)) {
+      loop index current-quality;
     }
   }
+  ?/Ok
 }
 
 write-ppm : {r : i64}. i64, i64, array u8 r -> unit ! Console;
@@ -1552,6 +1643,13 @@ main _ = {
   #exit-failure : i64;
   #exit-failure = 1;
 
+  // Says why, and ends with the failing status.
+  #fail : Photo/Error -> i64;
+  #fail reason = {
+    Photo/Error/write reason;
+    1
+  }
+
   args : {args-len : i64}. array u8 args-len = process/args();
 
   args-spans : varray (start : i64, len : i64) 64 = {
@@ -1571,46 +1669,13 @@ main _ = {
   filename-span : (start : i64, len : i64) = args-spans[1];
   filename : {filename-len : i64}. array u8 filename-len = args[filename-span.start ..< (filename-span.start + filename-span.len)];
 
-  mut names : varray u8 1_048_576 = varray/empty();
-  names-len : i64 = plat/list-dir filename (mut names);
-  in-directory : bool = names-len >= 0;
-
-  // The photos: the names in `names` that end in .jpg or .jpeg, or just the file named.
-  photos : varray (start : i64, len : i64) 16_384 = {
-    mut photos : varray (start : i64, len : i64) 16_384 = varray/empty();
-    if in-directory {
-      loop 0i64 \start = {
-        if start < names-len {
-          len : i64 = {
-            loop start \end = {
-              if names[end] == 0 {
-                end - start
-              } else {
-                loop (end + 1);
-              }
-            }
-          };
-          if is-jpeg-name names[start ..< (start + len)] {
-            varray/push! (mut photos) (start, len);
-          }
-          loop (start + len + 1);
-        }
-      }
-    } else {
-      varray/push! (mut photos) (start = 0, len = 0);
-    }
-    sort-photos names[0 ..] (mut photos);
-    photos
-  };
-  count : i64 = varray/len photos;
-  if count == 0 {
-    err-piece "no jpegs in directory\n";
-    #exit-failure;
+  Ok list = Photo/List/read filename else switch {
+    Failed reason = #fail reason;
   }
 
   mut scratch : Photo/Scratch = Photo/Scratch (image-buf = varray/empty(), planes = array/repeat varray/empty());
-  // Not filled with zeros: `load-photo` adds the zeros it needs, so a small picture does not pay for a big one.
   mut rgb : varray u8 73_400_320 = varray/empty();
+
   // Only the window and the modes named for it use the photo's preview; the others test the decoders.
   quality : Photo/Quality = switch mode {
     "ppm8" = Photo/Quality/Eighth;
@@ -1629,66 +1694,18 @@ main _ = {
   with Console console (mut held);
   defer Console/flush();
 
-  Ok photo-name = set-photo-path filename names[0 ..] photos[0] in-directory else switch {
-    TooLong = {
-      err-piece "path too long\n";
-      #exit-failure;
-    }
-  }
   switch mode {
     "" = {
-      plat/open-window 800 600 "phpto\u{0}";
-      Ok _ = show-photo photo-name quality (mut scratch) (mut rgb) else switch {
-        Failed reason = {
-          Photo/Error/write reason;
-          #exit-failure;
-        }
-      }
-
-      mut event : array i32 4 = array/repeat 0;
-      loop 0i64 quality \index current-quality = {
-        got : i32 = plat/poll-event (mut event);
-        if got == 0 {
-          _ = libc/usleep 10_000;
-          loop index current-quality;
-        }
-        kind : i32 = event[0];
-        key : i32 = event[1];
-        if (kind == 1) && ((key == 1)
-          || (key == 2)
-          || (key == 4)) {
-          next : i64 = when {
-            key == 1 = ((index + count) - 1) % count;
-            key == 2 = (index + 1) % count;
-            else index;
-          };
-          // Space goes from the preview to a quarter to the whole photo and back.
-          next-quality : Photo/Quality = if key == 4 { Photo/Quality/next current-quality } else { current-quality };
-          Ok next-name = set-photo-path filename names[0 ..] photos[next] in-directory else switch {
-            TooLong = {
-              err-piece "path too long\n";
-              #exit-failure;
-            }
-          }
-          Ok _ = show-photo next-name next-quality (mut scratch) (mut rgb) else switch {
-            Failed reason = {
-              Photo/Error/write reason;
-              #exit-failure;
-            }
-          }
-          loop next next-quality;
-        }
-        if (kind != 6) && ((kind != 1) || (key != 3)) {
-          loop index current-quality;
-        }
+      Ok = browse list quality (mut scratch) (mut rgb) else switch {
+        Failed reason = #fail reason;
       }
     }
     else {
+      Ok photo-name = Photo/List/path list 0 else switch {
+        Failed reason = #fail reason;
+      }
       Ok first = load-photo photo-name quality (mut scratch) (mut rgb) else switch {
-        Failed reason = {
-          Photo/Error/write reason;
-          #exit-failure;
-        }
+        Failed reason = #fail reason;
       }
       switch mode {
         "ppm" = write-ppm first.width first.height rgb[0 ..];
@@ -1739,7 +1756,6 @@ console/endln _ = {
   Console/flush();
 }
 
-// Holds up to 4096 bytes, which are the provider's state.
 console : known (provider Console (mut varray u8 4096) ! IO);
 console = (put, flush);
 where {
@@ -1768,14 +1784,14 @@ where {
 // A file descriptor.
 file/num : type = data i32;
 
-// A filename, up to 255 characters.
-file/name : type = data varray u8 255;
+// A filename, up to 4095 characters.
+file/name : type = data varray u8 4095;
 
 // Make a filename from a byte array.
 file/name/from-bytes : {n : i64}. array u8 n -> ?(TooLong | Ok file/name);
 file/name/from-bytes {n} bytes = {
-  if n <= 255 {
-    mut name : varray u8 255 = varray/empty();
+  if n <= 4095 {
+    mut name : varray u8 4095 = varray/empty();
     varray/append! (mut name) bytes;
     ?/Ok (file/name name)
   } else {
@@ -1786,7 +1802,7 @@ file/name/from-bytes {n} bytes = {
 // Open a file.
 file/open : file/name -> ?(Err | Ok file/num) ! IO;
 file/open name = {
-  mut name0 : varray u8 256 = varray/empty();
+  mut name0 : varray u8 4096 = varray/empty();
   varray/append! (mut name0) name.data[0 ..];
   varray/push! (mut name0) 0;
   fd : i32 = libc/open name0[0 ..] 0;
