@@ -9,15 +9,6 @@ parse-arg-spans {n} args out = {
   }
 }
 
-u16/from-be-bytes : array u8 2 -> u16;
-u16/from-be-bytes b = u16/swap-bytes (u16/from-le-bytes b);
-
-u32/from-be-bytes : array u8 4 -> u32;
-u32/from-be-bytes b = u32/swap-bytes (u32/from-le-bytes b);
-
-u8s/all-zero? : array u8 16 -> bool;
-u8s/all-zero? bytes = (u64/from-le-bytes bytes[0 for 8] | u64/from-le-bytes bytes[8 for 8]) == 0;
-
 Jpeg/Header : type = data (
   precision : u8,
   height : u16,
@@ -71,18 +62,10 @@ Jpeg/ScanComponent : type = data (
 // entries are 16 bytes each (attributes, size, offset from the start of the TIFF header, two more numbers), and the
 // first entry is the photo itself.
 Jpeg/Mpf/u16 : {n : i64}. array u8 n, i64, bool -> i64;
-Jpeg/Mpf/u16 bytes at big-endian = if big-endian {
-  cast i64 (u16/from-be-bytes bytes[at for 2])
-} else {
-  cast i64 (u16/from-le-bytes bytes[at for 2])
-};
+Jpeg/Mpf/u16 bytes at big-endian = if big-endian { cast i64 (u16/from-be-bytes bytes[at for 2]) } else { cast i64 (u16/from-le-bytes bytes[at for 2]) }
 
 Jpeg/Mpf/u32 : {n : i64}. array u8 n, i64, bool -> i64;
-Jpeg/Mpf/u32 bytes at big-endian = if big-endian {
-  cast i64 (u32/swap-bytes (u32/from-le-bytes bytes[at for 4]))
-} else {
-  cast i64 (u32/from-le-bytes bytes[at for 4])
-};
+Jpeg/Mpf/u32 bytes at big-endian = if big-endian { cast i64 (u32/swap-bytes (u32/from-le-bytes bytes[at for 4])) } else { cast i64 (u32/from-le-bytes bytes[at for 4]) }
 
 // Where the file's second image starts in `bytes` and how many bytes it has, if the file lists one. Cameras keep a preview
 // there.
@@ -101,18 +84,25 @@ Jpeg/Mpf/second-image {n} bytes = {
     }
     length : i64 = cast i64 (u16/from-be-bytes bytes[(segment-pos + 2) for 2]);
     next-segment-pos : i64 = segment-pos + 2 + length;
-    if (bytes[segment-pos + 1] == 0xE2) && (length >= 16) && (next-segment-pos <= n) && (u32/from-le-bytes bytes[(segment-pos + 4) for 4] == 0x0046504D) {
+    if (bytes[segment-pos + 1] == 0xE2)
+      && (length >= 16)
+      && (next-segment-pos <= n)
+      && (u32/from-le-bytes bytes[(segment-pos + 4) for 4] == 0x0046504D) {
       // The offsets in the table count from here, the byte order mark.
       tiff : i64 = segment-pos + 8;
       big-endian : bool = bytes[tiff] == 0x4D;
       table : i64 = tiff + Jpeg/Mpf/u32 bytes (tiff + 4) big-endian;
       entries : i64 = Jpeg/Mpf/u16 bytes table big-endian;
-      if (table + 2 + (entries * 12)) > n {
+      if (table
+        + 2
+        + (entries * 12)) > n {
         #done ?/None;
       }
       loop 0i64 \k = {
         if k < entries {
-          field : i64 = table + 2 + (k * 12);
+          field : i64 = table
+            + 2
+            + (k * 12);
           // The list of images, as bytes: 16 for each.
           if (Jpeg/Mpf/u16 bytes field big-endian == 0xB002) && (Jpeg/Mpf/u32 bytes (field + 4) big-endian >= 32) {
             list : i64 = tiff + Jpeg/Mpf/u32 bytes (field + 8) big-endian;
@@ -788,7 +778,7 @@ Jpeg/decode-eighth {m} jpeg colors bytes planes rgb = {
     }
   }
 
-  Jpeg/to-rgb jpeg colors planes (mut rgb) 0 (((cast i64 jpeg.height) + 7) / 8);
+  Jpeg/to-rgb jpeg colors planes (mut rgb) 0 ((cast i64 jpeg.height + 7) / 8);
 
   ?/Done
 }
@@ -807,7 +797,9 @@ Jpeg/decode-quarter {m} jpeg colors bytes planes rgb = {
 
   units-across : i64 = Jpeg/units-across jpeg;
   units-down : i64 = Jpeg/units-down jpeg;
-  needed : i64 = (units-across * Jpeg/max-horizontal jpeg) * (units-down * Jpeg/max-vertical jpeg) * 4;
+  needed : i64 = (units-across * Jpeg/max-horizontal jpeg)
+    * (units-down * Jpeg/max-vertical jpeg)
+    * 4;
   if needed > m {
     #done ?/TooBig;
   }
@@ -849,7 +841,7 @@ Jpeg/decode-quarter {m} jpeg colors bytes planes rgb = {
     }
   }
 
-  Jpeg/to-rgb jpeg colors planes (mut rgb) 0 (((cast i64 jpeg.height) + 3) / 4);
+  Jpeg/to-rgb jpeg colors planes (mut rgb) 0 ((cast i64 jpeg.height + 3) / 4);
 
   ?/Done
 }
@@ -895,7 +887,7 @@ Jpeg/colors jpeg scale = {
   #done x = x;
 
   step : i64 = 8 / scale;
-  width : i64 = ((cast i64 jpeg.width) + (step - 1)) / step;
+  width : i64 = (cast i64 jpeg.width + (step - 1)) / step;
   max-horizontal : i64 = Jpeg/max-horizontal jpeg;
   units-across : i64 = Jpeg/units-across jpeg;
 
@@ -1032,7 +1024,11 @@ Jpeg/Huffman/symbol-step table window = {
   length : u16 = entry >> 8;
   symbol : u16 = entry & 0xFF;
   size : u16 = symbol & 0xF;
-  if (entry != 0) && ((size != 0) || (symbol == 0x00) || (symbol == 0xF0)) && ((length + size) <= 12) {
+  if (entry != 0)
+    && ((size != 0)
+      || (symbol == 0x00)
+      || (symbol == 0xF0))
+    && ((length + size) <= 12) {
     advance : u16 = when {
       symbol == 0x00 = 0x400;
       symbol == 0xF0 = 0x100;
@@ -1050,7 +1046,9 @@ Jpeg/Huffman/build-dc-fast table = {
     entry : u16 = table.huffman.lookup[i >> 3];
     length : u8 = cast% u8 (entry >> 8);
     size : u8 = cast% u8 entry;
-    if (entry != 0) && (size <= 11) && ((length + size) <= 12) {
+    if (entry != 0)
+      && (size <= 11)
+      && ((length + size) <= 12) {
       extra : i64 = (i >> (12 - (length + size))) & ((1i64 << size) - 1);
       // As in `read-signed`.
       difference : i64 = when {
@@ -1144,17 +1142,6 @@ Jpeg/Huffman/decode-symbol reader table = {
 zigzag : known (array (u8< 64) 64);
 zigzag = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
 
-// Clock 8 is CLOCK_UPTIME_RAW on macOS. No IO on purpose, so code without it can be timed; the compiler may move or
-// merge calls, so time whole stages.
-libc/nanoseconds : i32 -> u64;
-libc/nanoseconds clock = extern clock_gettime_nsec_np clock;
-
-now : unit -> u64;
-now _ = libc/nanoseconds 8;
-
-libc/write : {n : i64}. i32, array u8 n, i64 -> i64 ! IO;
-libc/write {n} fd bytes count = extern write fd bytes count;
-
 err-piece : {m : i64}. array u8 m -> unit ! IO;
 err-piece {m} piece = {
   _ = libc/write 2 piece m;
@@ -1172,11 +1159,6 @@ plat/present {n} rgb w h = extern plat_present rgb w h;
 libc/usleep : u32 -> i32 ! IO;
 libc/usleep microseconds = extern usleep microseconds;
 
-write-piece : {m : i64}. array u8 m -> unit ! IO;
-write-piece {m} piece = {
-  _ = libc/write 1 piece m;
-}
-
 // The directory calls are the 64-bit-inode ones of macOS: a directory entry there has its length of name at byte 18 (2
 // bytes), its type at byte 20 (8 is a regular file) and its name at byte 21.
 libc/opendir : {n : i64}. array u8 n -> u64 ! IO;
@@ -1187,15 +1169,6 @@ libc/readdir directory = extern readdir$INODE64 directory;
 
 libc/closedir : u64 -> i32 ! IO;
 libc/closedir directory = extern closedir directory;
-
-libc/open : {n : i64}. array u8 n, i32 -> i32 ! IO;
-libc/open path flags = extern open path flags ...;
-
-libc/pread : {n : i64}. i32, mut array u8 n, i64, i64 -> i64 ! IO;
-libc/pread {n} fd into count offset = extern pread fd into count offset;
-
-libc/close : i32 -> i32 ! IO;
-libc/close fd = extern close fd;
 
 libc/read-memory : {n : i64}. mut array u8 n, u64, i64 -> u64 ! IO;
 libc/read-memory into from count = extern memcpy into from count;
@@ -1226,7 +1199,7 @@ plat/list-dir {n, m} path out = {
     }
     mut header : array u8 24 = array/repeat 0;
     _ = libc/read-memory (mut header) entry 21;
-    name-len : i64 = (cast i64 header[18]) + ((cast i64 header[19]) * 256);
+    name-len : i64 = cast i64 header[18] + (cast i64 header[19] * 256);
     if header[20] != 8 {
       loop used;
     }
@@ -1247,7 +1220,7 @@ has-suffix-ignoring-case word suffix = {
   #done : bool -> bool;
   #done found = found;
 
-  start : i64 = (array/len word) - (array/len suffix);
+  start : i64 = array/len word - array/len suffix;
   if start < 0 {
     #done false;
   }
@@ -1255,9 +1228,7 @@ has-suffix-ignoring-case word suffix = {
     if (word[start + i] | 32) != suffix[i] {
       #done false;
     }
-  } else {
-    true
-  }
+  } else true
 }
 
 is-jpeg-name : {n : i64}. array u8 n -> bool;
@@ -1268,13 +1239,11 @@ name-before names a b = {
   #done : bool -> bool;
   #done before = before;
 
-  along (0 ..< (if a.len < b.len { a.len } else { b.len })) \i = {
+  along (0 ..< if a.len < b.len { a.len } else { b.len }) \i = {
     if names[a.start + i] != names[b.start + i] {
       #done (names[a.start + i] < names[b.start + i]);
     }
-  } else {
-    a.len < b.len
-  }
+  } else a.len < b.len
 }
 
 // Moves the photo at `root` down until neither of its two children (at 2 * root + 1 and 2 * root + 2, among the first
@@ -1300,7 +1269,9 @@ sort-photos : {n : i64, m : i64}. array u8 n, mut varray (start : i64, len : i64
 sort-photos names photos = {
   count : i64 = varray/len photos;
   for (0 ..< (count / 2)) \k = {
-    sift-down names (mut photos) ((count / 2) - 1 - k) count;
+    sift-down names (mut photos) ((count / 2)
+      - 1
+      - k) count;
   }
   for (1 ..< count) \k = {
     last : i64 = count - k;
@@ -1313,14 +1284,15 @@ sort-photos names photos = {
 
 // Fills `path` with the path of photo number `index`: its name inside the directory `dir`, or `dir` itself when it is
 // the photo.
-set-photo-path : {n : i64, m : i64}. array u8 n, array u8 m, (start : i64, len : i64), bool, mut varray u8 4096 -> unit;
-set-photo-path dir names name in-directory path = {
-  varray/clear (mut path);
+set-photo-path : {n : i64, m : i64}. array u8 n, array u8 m, (start : i64, len : i64), bool -> ?(TooLong | Ok file/name);
+set-photo-path dir names name in-directory = {
+  mut path : varray u8 4096 = varray/empty();
   varray/append! (mut path) dir;
   if in-directory {
     varray/push! (mut path) 47;
     varray/append! (mut path) names[name.start ..< (name.start + name.len)];
   }
+  file/name/from-bytes path[0 ..]
 }
 
 // Makes `rgb` at least `needed` bytes long, in steps of a mebibyte of zeros.
@@ -1351,176 +1323,228 @@ Rgb/ensure rgb needed = {
   }
 }
 
-// `shrink` 1 decodes the whole picture, 4 a quarter as wide and tall and 8 an eighth (see `Jpeg/decode-eighth` and `Jpeg/decode-quarter`).
-// Decodes `preview`, a JPEG that came with a photo `photo-width` wide, if this decoder can read it and it is bigger than an
-// eighth of the photo. `None` if not; `rgb` may have been grown anyway.
-Jpeg/decode-preview : {k : i64, r : i64}. array u8 k, i64, mut array (varray u8 131_072) 3, mut varray u8 r -> ?(None | Ok (width : i64, height : i64)) ! IO;
-Jpeg/decode-preview preview photo-width planes rgb = {
-  #done : ?(None | Ok (width : i64, height : i64)) -> ?(None | Ok (width : i64, height : i64));
-  #done x = x;
+////////////////////////////////////////////////////////////////////////////////
+// photo
 
-  Ok jpeg = Jpeg/Header/parse preview else switch {
-    Bad = {
-      #done ?/None;
-    }
-    Unsupported = {
-      #done ?/None;
-    }
-  }
-  if (cast i64 jpeg.width) <= ((photo-width + 7) / 8) {
-    #done ?/None;
-  }
-  Ok colors = Jpeg/colors jpeg 8 else switch {
-    TooWide = {
-      #done ?/None;
-    }
-  }
-  Rgb/ensure (mut rgb) (colors.width * (cast i64 jpeg.height) * 3);
-  Done = Jpeg/decode jpeg colors preview (mut planes) (mut rgb) else switch {
-    TooBig = {
-      #done ?/None;
-    }
-  }
-  ?/Ok (width = cast i64 jpeg.width, height = cast i64 jpeg.height)
+// Why a photo could not be loaded.
+Photo/Error : type {
+  | Bad
+  | CantOpen
+  | CantRead
+  | FileTooBig
+  | NoPreview
+  | TooBig
+  | TooWide
+  | Unsupported
 }
 
-// Reads the start of the file `fd` into `head` to find the photo's width and where its preview is, then the preview into
-// `preview-bytes`: its size and the photo's width, or `None` if the file lists no preview, or it does not fit.
-Jpeg/preview-span : i32, mut array u8 131_072, mut array u8 524_288 -> ?(None | Ok (size : i64, photo-width : i64)) ! IO;
-Jpeg/preview-span fd head preview-bytes = {
-  #done : ?(None | Ok (size : i64, photo-width : i64)) -> ?(None | Ok (size : i64, photo-width : i64));
+Photo/Error/write : Photo/Error -> unit ! IO;
+Photo/Error/write reason = {
+  switch reason {
+    Bad = err-piece "bad\n";
+    CantOpen = err-piece "can't open\n";
+    CantRead = err-piece "can't read\n";
+    FileTooBig = err-piece "file too big\n";
+    NoPreview = err-piece "no preview\n";
+    TooBig = err-piece "too big\n";
+    TooWide = err-piece "too wide\n";
+    Unsupported = err-piece "unsupported\n";
+  }
+}
+
+// The memory that loading a photo works in, kept between photos so that none of it is allocated again.
+Photo/Scratch : type = data (
+  // The bytes of the file being read, or of the preview in it.
+  image-buf : varray u8 16_777_216,
+  // One row of units of each plane: up to 8192 samples wide (what `Jpeg/colors` accepts), 16 rows tall.
+  planes : array (varray u8 2_097_152) 3,
+);
+
+// A photo, as it is in `rgb`.
+Photo/Picture : type = data (
+  width : i64,
+  height : i64,
+  // Nanoseconds that rendering it took.
+  decode-ns : u64,
+);
+
+// How much of a photo to decode. `Preview` is the picture that came with the photo in its file, which is not a lower
+// quality of the photo but a second JPEG, and not every photo has one.
+Photo/Quality : type {
+  | Preview
+  | Eighth
+  | Quarter
+  | Full
+}
+
+// How much smaller than the picture to render the JPEG is, in each direction: 1 is the whole of it. A preview is
+// rendered whole.
+Photo/Quality/shrink : Photo/Quality -> i64;
+Photo/Quality/shrink quality = {
+  switch quality {
+    Preview = 1;
+    Eighth = 8;
+    Quarter = 4;
+    Full = 1;
+  }
+}
+
+// What the space key goes to from this quality.
+Photo/Quality/next : Photo/Quality -> Photo/Quality;
+Photo/Quality/next quality = {
+  switch quality {
+    Preview = Photo/Quality/Quarter;
+    Eighth = Photo/Quality/Quarter;
+    Quarter = Photo/Quality/Full;
+    Full = Photo/Quality/Preview;
+  }
+}
+
+// Turns the JPEG `bytes`, whose header is `jpeg`, into pixels in `rgb`, at 1/`shrink` of its size: 8, 4 or 1.
+Jpeg/render : {n : i64, m : i64, r : i64}. Jpeg/Header, array u8 n, i64, mut array (varray u8 m) 3, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/Picture) ! IO + Timer;
+Jpeg/render jpeg bytes shrink planes rgb = {
+  #done : ?(Failed Photo/Error | Ok Photo/Picture) -> ?(Failed Photo/Error | Ok Photo/Picture);
   #done x = x;
 
-  got : i64 = libc/pread fd (mut head) 131_072 0;
-  if got <= 0 {
-    #done ?/None;
+  Ok colors = Jpeg/colors jpeg (8 / shrink) else switch {
+    TooWide = #done (?/Failed Photo/Error/TooWide);
   }
-  start : {m : i64}. array u8 m = head[0 ..< got];
-  Ok photo = Jpeg/Header/parse start else switch {
-    Bad = {
-      #done ?/None;
-    }
-    Unsupported = {
-      #done ?/None;
-    }
+  height : i64 = (cast i64 jpeg.height + (shrink - 1)) / shrink;
+  Rgb/ensure (mut rgb) (colors.width * height * 3);
+  Timer/start();
+  decoded : ?(TooBig | Done) = when {
+    shrink == 8 = Jpeg/decode-eighth jpeg colors bytes (mut planes) (mut rgb);
+    shrink == 4 = Jpeg/decode-quarter jpeg colors bytes (mut planes) (mut rgb);
+    else Jpeg/decode jpeg colors bytes (mut planes) (mut rgb);
+  };
+  Done = decoded else switch {
+    TooBig = #done (?/Failed Photo/Error/TooBig);
   }
-  Ok found = Jpeg/Mpf/second-image start else switch {
-    None = {
-      #done ?/None;
-    }
+  ?/Ok (Photo/Picture (width = colors.width, height, decode-ns = Timer/stop()))
+}
+
+// Replaces what `bytes` holds with the whole of the file. The least width the JPEG has to have to be worth rendering:
+// any.
+photo/read-whole : {n : i64}. file/num, mut varray u8 n -> ?(Failed Photo/Error | Ok i64) ! IO;
+photo/read-whole file bytes = {
+  varray/clear (mut bytes);
+  switch file/read file (mut bytes) {
+    Ok = ?/Ok 0;
+    Err = ?/Failed Photo/Error/CantRead;
+    TooBig = ?/Failed Photo/Error/FileTooBig;
+  }
+}
+
+// Replaces what `bytes` holds with the photo's preview, the second image in the list of images at the start of the file,
+// or `NoPreview` if there is none or it is too big to be worth it. The least width the preview has to have to be worth
+// rendering: an eighth of the photo's, which is what the photo itself gives at 1/8.
+photo/read-preview : {n : i64}. file/num, mut varray u8 n -> ?(Failed Photo/Error | Ok i64) ! IO;
+photo/read-preview file bytes = {
+  #done : ?(Failed Photo/Error | Ok i64) -> ?(Failed Photo/Error | Ok i64);
+  #done x = x;
+
+  // The start of the file has the photo's header and the list of images.
+  varray/clear (mut bytes);
+  Ok _ = file/read-range file (offset = 0, count = 131_072) (mut bytes) else switch {
+    Err = #done (?/Failed Photo/Error/CantRead);
+    TooBig = #done (?/Failed Photo/Error/FileTooBig);
+  }
+  Ok photo = Jpeg/Header/parse bytes[0 ..] else switch {
+    Bad = #done (?/Failed Photo/Error/Bad);
+    Unsupported = #done (?/Failed Photo/Error/Unsupported);
+  }
+  Ok found = Jpeg/Mpf/second-image bytes[0 ..] else switch {
+    None = #done (?/Failed Photo/Error/NoPreview);
   }
   if found.size > 524_288 {
-    #done ?/None;
+    #done (?/Failed Photo/Error/NoPreview);
   }
-  if libc/pread fd (mut preview-bytes) found.size found.start != found.size {
-    #done ?/None;
+  varray/clear (mut bytes);
+  Ok num-bytes = file/read-range file (offset = found.start, count = found.size) (mut bytes) else switch {
+    Err = #done (?/Failed Photo/Error/CantRead);
+    TooBig = #done (?/Failed Photo/Error/FileTooBig);
   }
-  ?/Ok (size = found.size, photo-width = cast i64 photo.width)
+  // The file ends before the list of images says it does.
+  if num-bytes != found.size {
+    #done (?/Failed Photo/Error/NoPreview);
+  }
+  ?/Ok ((cast i64 photo.width + 7) / 8)
 }
 
-// Decodes the preview of the photo in the file at `path` without reading the rest of the file. `None` if there is nothing
-// usable, and then `rgb` may have been grown.
-load-preview : {k : i64, r : i64}. array u8 k, mut array u8 131_072, mut array u8 524_288, mut array (varray u8 131_072) 3, mut varray u8 r -> ?(None | Ok (width : i64, height : i64, decode-ns : u64)) ! IO;
-load-preview path head preview-bytes planes rgb = {
-  mut path-zero : varray u8 4096 = varray/empty();
-  varray/append! (mut path-zero) path;
-  varray/push! (mut path-zero) 0;
-  fd : i32 = libc/open path-zero[0 ..] 0;
-  if fd < 0 {
-    ?/None
-  } else {
-    span : ?(None | Ok (size : i64, photo-width : i64)) = Jpeg/preview-span fd (mut head) (mut preview-bytes);
-    _ = libc/close fd;
-    switch span {
-      None = {
-        ?/None
-      }
-      Ok found = {
-        decode-start : u64 = now();
-        switch Jpeg/decode-preview preview-bytes[0 ..< found.size] found.photo-width (mut planes) (mut rgb) {
-          None = {
-            ?/None
-          }
-          Ok decoded = {
-            ?/Ok (width = decoded.width, height = decoded.height, decode-ns = now() - decode-start)
-          }
-        }
-      }
-    }
-  }
-}
-
-load-photo : {k : i64, r : i64}. array u8 k, i64, mut varray u8 16_777_216, mut array (varray u8 131_072) 3, mut array (varray u8 2_097_152) 3, mut varray u8 r, mut array u8 131_072, mut array u8 524_288, bool -> ?(Failed | Ok (width : i64, height : i64, decode-ns : u64, preview : bool)) ! IO;
-load-photo path shrink image-buf planes small-planes rgb head preview-bytes allow-preview = {
-  #done : ?(Failed | Ok (width : i64, height : i64, decode-ns : u64, preview : bool)) -> ?(Failed | Ok (width : i64, height : i64, decode-ns : u64, preview : bool));
+// Loads the photo in the file `filename` into `rgb`, at exactly `quality`.
+load-photo : {r : i64}. file/name, Photo/Quality, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/Picture) ! IO + Timer;
+load-photo filename quality scratch rgb = {
+  #done : ?(Failed Photo/Error | Ok Photo/Picture) -> ?(Failed Photo/Error | Ok Photo/Picture);
   #done x = x;
 
-  if (shrink == 8) && allow-preview {
-    switch load-preview path (mut head) (mut preview-bytes) (mut planes) (mut rgb) {
-      None = {}
-      Ok preview = {
-        #done (?/Ok (width = preview.width, height = preview.height, decode-ns = preview.decode-ns, preview = true));
-      }
-    }
+  Ok file = file/open filename else switch {
+    Err = #done (?/Failed Photo/Error/CantOpen);
+  }
+  defer file/close file;
+
+  // The JPEG to render, in `image-buf`: the whole file, or the preview in it.
+  read : ?(Failed Photo/Error | Ok i64) = switch quality {
+    Preview = photo/read-preview file (mut scratch.image-buf);
+    Eighth = photo/read-whole file (mut scratch.image-buf);
+    Quarter = photo/read-whole file (mut scratch.image-buf);
+    Full = photo/read-whole file (mut scratch.image-buf);
+  };
+  Ok least-width = read else switch {
+    Failed reason = #done (?/Failed reason);
   }
 
-  varray/clear (mut image-buf);
-  file/read-all! path (mut image-buf);
-
-  Ok jpeg = Jpeg/Header/parse image-buf[0 ..] else switch {
-    Bad = {
-      err-piece "bad\n";
-      #done ?/Failed;
-    }
-    Unsupported = {
-      err-piece "unsupported\n";
-      #done ?/Failed;
-    }
+  Ok jpeg = Jpeg/Header/parse scratch.image-buf[0 ..] else switch {
+    Bad = #done (?/Failed Photo/Error/Bad);
+    Unsupported = #done (?/Failed Photo/Error/Unsupported);
   }
-  Ok colors = Jpeg/colors jpeg (8 / shrink) else switch {
-    TooWide = {
-      err-piece "too wide\n";
-      #done ?/Failed;
-    }
+  if cast i64 jpeg.width <= least-width {
+    #done (?/Failed Photo/Error/NoPreview);
   }
-  Rgb/ensure (mut rgb) (colors.width * (((cast i64 jpeg.height) + (shrink - 1)) / shrink) * 3);
-  if shrink != 1 {
-    decode-start : u64 = now();
-    Done = (if shrink == 8 { Jpeg/decode-eighth jpeg colors image-buf[0 ..] (mut small-planes) (mut rgb) } else { Jpeg/decode-quarter jpeg colors image-buf[0 ..] (mut small-planes) (mut rgb) }) else switch {
-      TooBig = {
-        err-piece "too big\n";
-        #done ?/Failed;
-      }
-    }
-    #done (?/Ok (width = colors.width, height = ((cast i64 jpeg.height) + (shrink - 1)) / shrink, decode-ns = now() - decode-start, preview = false));
-  }
-  decode-start : u64 = now();
-  Done = Jpeg/decode jpeg colors image-buf[0 ..] (mut planes) (mut rgb) else switch {
-    TooBig = {
-      err-piece "too big\n";
-      #done ?/Failed;
-    }
-  }
-  ?/Ok (width = cast i64 jpeg.width, height = cast i64 jpeg.height, decode-ns = now() - decode-start, preview = false)
+  Jpeg/render jpeg scratch.image-buf[0 ..] (Photo/Quality/shrink quality) (mut scratch.planes) (mut rgb)
 }
 
-write-ppm : {r : i64}. i64, i64, array u8 r -> unit ! IO;
+// Loads the photo in the file `name` at `quality`, shows it in the window and logs how long that took. If a `Preview`
+// can't be loaded, the photo shows at `Eighth` instead, which the result says.
+show-photo : {r : i64}. file/name, Photo/Quality, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/Quality) ! IO + Timer + Console;
+show-photo name quality scratch rgb = {
+  #done : ?(Failed Photo/Error | Ok Photo/Quality) -> ?(Failed Photo/Error | Ok Photo/Quality);
+  #done x = x;
+
+  switch load-photo name quality (mut scratch) (mut rgb) {
+    Failed reason = {
+      if quality == Photo/Quality/Preview {
+        #done (show-photo name Photo/Quality/Eighth (mut scratch) (mut rgb));
+      }
+      ?/Failed reason
+    }
+    Ok loaded = {
+      Timer/start();
+      plat/present rgb[0 ..] (cast! i32 loaded.width) (cast! i32 loaded.height);
+      log-photo name.data[0 ..] quality loaded.decode-ns (Timer/stop());
+      ?/Ok quality
+    }
+  }
+}
+
+write-ppm : {r : i64}. i64, i64, array u8 r -> unit ! Console;
 write-ppm width height rgb = {
-  show "P6\n{width}\n{height}\n255\n" write-piece;
-  write-piece rgb[0 ..< ((width * height) * 3)];
+  show "P6\n{width}\n{height}\n255" console/put;
+  console/endln();
+  Console/put rgb[0 ..< ((width * height) * 3)];
 }
 
-log-photo : {n : i64}. array u8 n, i64, bool, u64, u64 -> unit ! IO;
-log-photo path shrink preview decode-ns present-ns = {
-  write-piece "decoded ";
-  write-piece path;
-  when {
-    preview = write-piece " (preview)";
-    shrink == 8 = write-piece " (1/8)";
-    shrink == 4 = write-piece " (1/4)";
-    else write-piece " (full)";
+log-photo : {n : i64}. array u8 n, Photo/Quality, u64, u64 -> unit ! Console;
+log-photo path quality decode-ns present-ns = {
+  Console/put "decoded ";
+  Console/put path;
+  switch quality {
+    Preview = Console/put " (preview)";
+    Eighth = Console/put " (1/8)";
+    Quarter = Console/put " (1/4)";
+    Full = Console/put " (full)";
   }
-  show " in {decode-ns / 1_000_000} ms, shown in {present-ns / 1_000_000} ms\n" write-piece;
+  show " in {decode-ns / 1_000_000} ms, shown in {present-ns / 1_000_000} ms" console/put;
+  console/endln();
 }
 
 main : unit -> i64 ! IO;
@@ -1559,11 +1583,15 @@ main _ = {
         if start < names-len {
           len : i64 = {
             loop start \end = {
-              if names[end] == 0 { end - start } else { loop (end + 1) }
+              if names[end] == 0 {
+                end - start
+              } else {
+                loop (end + 1);
+              }
             }
           };
           if is-jpeg-name names[start ..< (start + len)] {
-            varray/push! (mut photos) (start = start, len = len);
+            varray/push! (mut photos) (start, len);
           }
           loop (start + len + 1);
         }
@@ -1580,108 +1608,297 @@ main _ = {
     #exit-failure;
   }
 
-  mut path : varray u8 4096 = varray/empty();
-  mut image-buf : varray u8 16_777_216 = varray/empty();
-  // One row of units of each plane: up to 8192 samples wide (what `Jpeg/colors` accepts), 16 rows tall.
-  mut planes : array (varray u8 131_072) 3 = array/repeat varray/empty();
-  mut small-planes : array (varray u8 2_097_152) 3 = array/repeat varray/empty();
-  // The start of a file, and the preview from the end of it, for `load-preview`.
-  mut head : array u8 131_072 = array/repeat 0;
-  mut preview-bytes : array u8 524_288 = array/repeat 0;
+  mut scratch : Photo/Scratch = Photo/Scratch (image-buf = varray/empty(), planes = array/repeat varray/empty());
   // Not filled with zeros: `load-photo` adds the zeros it needs, so a small picture does not pay for a big one.
   mut rgb : varray u8 73_400_320 = varray/empty();
-  // How much smaller than the photo the picture is, in each direction: 1 is the whole photo.
-  shrink : i64 = switch mode {
-    "ppm8" = 8;
-    "bench8" = 8;
-    "ppm4" = 4;
-    "bench4" = 4;
-    "ppm-preview" = 8;
-    "bench-preview" = 8;
-    "" = 8;
-    else 1;
-  };
   // Only the window and the modes named for it use the photo's preview; the others test the decoders.
-  allow-preview : bool = switch mode {
-    "" = true;
-    "ppm-preview" = true;
-    "bench-preview" = true;
-    else false;
+  quality : Photo/Quality = switch mode {
+    "ppm8" = Photo/Quality/Eighth;
+    "bench8" = Photo/Quality/Eighth;
+    "ppm4" = Photo/Quality/Quarter;
+    "bench4" = Photo/Quality/Quarter;
+    "ppm-preview" = Photo/Quality/Preview;
+    "bench-preview" = Photo/Quality/Preview;
+    "" = Photo/Quality/Preview;
+    else Photo/Quality/Full;
   };
 
-  set-photo-path filename names[0 ..] photos[0] in-directory (mut path);
-  Ok first = load-photo path[0 ..] shrink (mut image-buf) (mut planes) (mut small-planes) (mut rgb) (mut head) (mut preview-bytes) allow-preview else switch {
-    Failed = {
+  mut started : varray u64 256 = varray/empty();
+  with Timer timer (mut started);
+  mut held : varray u8 4096 = varray/empty();
+  with Console console (mut held);
+  defer Console/flush();
+
+  Ok photo-name = set-photo-path filename names[0 ..] photos[0] in-directory else switch {
+    TooLong = {
+      err-piece "path too long\n";
       #exit-failure;
     }
   }
-
   switch mode {
-    "ppm" = write-ppm first.width first.height rgb[0 ..];
-    "ppm8" = write-ppm first.width first.height rgb[0 ..];
-    "ppm4" = write-ppm first.width first.height rgb[0 ..];
-    "ppm-preview" = write-ppm first.width first.height rgb[0 ..];
-    "bench" = {
-      show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
-    }
-    "bench8" = {
-      show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
-    }
-    "bench4" = {
-      show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
-    }
-    "bench-preview" = {
-      show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
-    }
     "" = {
       plat/open-window 800 600 "phpto\u{0}";
-      present-start : u64 = now();
-      plat/present rgb[0 ..] (cast! i32 first.width) (cast! i32 first.height);
-      log-photo path[0 ..] shrink first.preview first.decode-ns (now() - present-start);
+      Ok _ = show-photo photo-name quality (mut scratch) (mut rgb) else switch {
+        Failed reason = {
+          Photo/Error/write reason;
+          #exit-failure;
+        }
+      }
 
       mut event : array i32 4 = array/repeat 0;
-      loop 0i64 shrink \index current-shrink = {
+      loop 0i64 quality \index current-quality = {
         got : i32 = plat/poll-event (mut event);
         if got == 0 {
           _ = libc/usleep 10_000;
-          loop index current-shrink;
+          loop index current-quality;
         }
         kind : i32 = event[0];
         key : i32 = event[1];
-        if (kind == 1) && ((key == 1) || (key == 2) || (key == 4)) {
+        if (kind == 1) && ((key == 1)
+          || (key == 2)
+          || (key == 4)) {
           next : i64 = when {
             key == 1 = ((index + count) - 1) % count;
             key == 2 = (index + 1) % count;
             else index;
           };
-          // Space goes from an eighth to a quarter to the whole photo and back.
-          next-shrink : i64 = when {
-            key != 4 = current-shrink;
-            current-shrink == 8 = 4;
-            current-shrink == 4 = 1;
-            else 8;
-          };
-          set-photo-path filename names[0 ..] photos[next] in-directory (mut path);
-          Ok shown = load-photo path[0 ..] next-shrink (mut image-buf) (mut planes) (mut small-planes) (mut rgb) (mut head) (mut preview-bytes) allow-preview else switch {
-            Failed = {
+          // Space goes from the preview to a quarter to the whole photo and back.
+          next-quality : Photo/Quality = if key == 4 { Photo/Quality/next current-quality } else { current-quality };
+          Ok next-name = set-photo-path filename names[0 ..] photos[next] in-directory else switch {
+            TooLong = {
+              err-piece "path too long\n";
               #exit-failure;
             }
           }
-          next-present-start : u64 = now();
-          plat/present rgb[0 ..] (cast! i32 shown.width) (cast! i32 shown.height);
-          log-photo path[0 ..] next-shrink shown.preview shown.decode-ns (now() - next-present-start);
-          loop next next-shrink;
+          Ok _ = show-photo next-name next-quality (mut scratch) (mut rgb) else switch {
+            Failed reason = {
+              Photo/Error/write reason;
+              #exit-failure;
+            }
+          }
+          loop next next-quality;
         }
         if (kind != 6) && ((kind != 1) || (key != 3)) {
-          loop index current-shrink;
+          loop index current-quality;
         }
       }
     }
     else {
-      err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | bench]\n";
-      #exit-failure;
+      Ok first = load-photo photo-name quality (mut scratch) (mut rgb) else switch {
+        Failed reason = {
+          Photo/Error/write reason;
+          #exit-failure;
+        }
+      }
+      switch mode {
+        "ppm" = write-ppm first.width first.height rgb[0 ..];
+        "ppm8" = write-ppm first.width first.height rgb[0 ..];
+        "ppm4" = write-ppm first.width first.height rgb[0 ..];
+        "ppm-preview" = write-ppm first.width first.height rgb[0 ..];
+        "bench" = {
+          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
+          console/endln();
+        }
+        "bench8" = {
+          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
+          console/endln();
+        }
+        "bench4" = {
+          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
+          console/endln();
+        }
+        "bench-preview" = {
+          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
+          console/endln();
+        }
+        else {
+          err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | bench]\n";
+          #exit-failure;
+        }
+      }
     }
   }
 
   0
 }
+
+////////////////////////////////////////////////////////////////////////////////
+// console
+
+Console : context {
+  | put : {m : i64}. array u8 m -> unit
+  | flush : unit -> unit
+}
+
+console/put : {m : i64}. array u8 m -> unit ! Console;
+console/put bytes = Console/put bytes;
+
+console/endln : unit -> unit ! Console;
+console/endln _ = {
+  Console/put "\n";
+  Console/flush();
+}
+
+// Holds up to 4096 bytes, which are the provider's state.
+console : known (provider Console (mut varray u8 4096) ! IO);
+console = (put, flush);
+where {
+  put : {m : i64}. mut varray u8 4096, array u8 m -> unit ! IO;
+  put {m} held bytes = {
+    if m > (4096 - varray/len held) {
+      flush (mut held) ();
+    }
+    if m > 4096 {
+      _ = libc/write 1 bytes m;
+    } else {
+      varray/append! (mut held) bytes;
+    }
+  }
+
+  flush : mut varray u8 4096, unit -> unit ! IO;
+  flush held _ = {
+    _ = libc/write 1 held[0 ..] (varray/len held);
+    varray/clear (mut held);
+  }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// file
+
+// A file descriptor.
+file/num : type = data i32;
+
+// A filename, up to 255 characters.
+file/name : type = data varray u8 255;
+
+// Make a filename from a byte array.
+file/name/from-bytes : {n : i64}. array u8 n -> ?(TooLong | Ok file/name);
+file/name/from-bytes {n} bytes = {
+  if n <= 255 {
+    mut name : varray u8 255 = varray/empty();
+    varray/append! (mut name) bytes;
+    ?/Ok (file/name name)
+  } else {
+    ?/TooLong
+  }
+}
+
+// Open a file.
+file/open : file/name -> ?(Err | Ok file/num) ! IO;
+file/open name = {
+  mut name0 : varray u8 256 = varray/empty();
+  varray/append! (mut name0) name.data[0 ..];
+  varray/push! (mut name0) 0;
+  fd : i32 = libc/open name0[0 ..] 0;
+  if fd < 0 { ?/Err } else { ?/Ok (file/num fd) }
+}
+
+// Close a file, ignoring any errors.
+file/close : file/num -> unit ! IO;
+file/close file = {
+  _ = libc/close file.data;
+}
+
+// Read a byte range of a file.
+file/read-range : {n : i64}. file/num, (offset : i64, count : i64), mut varray u8 n -> ?(Err | TooBig | Ok i64) ! IO;
+file/read-range {n} file (offset, count) out = {
+  #done : ?(Err | TooBig | Ok i64) -> ?(Err | TooBig | Ok i64);
+  #done x = x;
+
+  start : i64 = varray/len out;
+  mut chunk : array u8 65_536 = array/repeat 0;
+  loop 0i64 \added = {
+    remaining : i64 = count - added;
+    if remaining <= 0 {
+      #done (?/Ok added);
+    }
+    want : i64 = if remaining < 65_536 { remaining } else { 65_536 };
+    num-bytes : i64 = libc/pread file.data (mut chunk) want (offset + added);
+    when {
+      num-bytes == 0 = #done (?/Ok added);
+      num-bytes < 0 = {
+        varray/truncate! (mut out) start;
+        #done ?/Err;
+      }
+      num-bytes > (n - varray/len out) = {
+        varray/truncate! (mut out) start;
+        #done ?/TooBig;
+      }
+    }
+    varray/append! (mut out) chunk[0 ..< num-bytes];
+    loop (added + num-bytes);
+  }
+}
+
+// Read an entire file.
+file/read : {n : i64}. file/num, mut varray u8 n -> ?(Err | TooBig | Ok) ! IO;
+file/read {n} file out = {
+  count : i64 = (n - varray/len out) + 1;
+  switch file/read-range file (offset = 0, count) (mut out) {
+    Ok _ = ?/Ok;
+    Err = ?/Err;
+    TooBig = ?/TooBig;
+  }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// libc
+
+libc/CLOCK_UPTIME_RAW : known i32;
+libc/CLOCK_UPTIME_RAW = 8;
+
+libc/close : i32 -> i32 ! IO;
+libc/close fd = extern close fd;
+
+libc/clock_gettime_nsec_np : i32 -> u64 ! IO;
+libc/clock_gettime_nsec_np clock = extern clock_gettime_nsec_np clock;
+
+libc/open : {n : i64}. array u8 n, i32 -> i32 ! IO;
+libc/open path flags = extern open path flags ...;
+
+libc/pread : {n : i64}. i32, mut array u8 n, i64, i64 -> i64 ! IO;
+libc/pread {n} fd into count offset = extern pread fd into count offset;
+
+libc/write : {n : i64}. i32, array u8 n, i64 -> i64 ! IO;
+libc/write {n} fd bytes count = extern write fd bytes count;
+
+////////////////////////////////////////////////////////////////////////////////
+// timer
+
+Timer : context {
+  | start : unit -> unit
+  | stop : unit -> u64
+}
+
+timer : known (provider Timer (mut varray u64 256) ! IO);
+timer = (start, stop);
+where {
+  start : mut varray u64 256, unit -> unit ! IO;
+  start timers _ = varray/push! (mut timers) (libc/clock_gettime_nsec_np libc/CLOCK_UPTIME_RAW);
+
+  stop : mut varray u64 256, unit -> u64 ! IO;
+  stop timers _ = {
+    switch varray/pop (mut timers) {
+      Some n = libc/clock_gettime_nsec_np libc/CLOCK_UPTIME_RAW - n;
+      None = 0;
+    }
+  }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// u8s
+
+u8s/all-zero? : array u8 16 -> bool;
+u8s/all-zero? bytes = (u64/from-le-bytes bytes[0 for 8] | u64/from-le-bytes bytes[8 for 8]) == 0;
+
+////////////////////////////////////////////////////////////////////////////////
+// u16
+
+u16/from-be-bytes : array u8 2 -> u16;
+u16/from-be-bytes b = u16/swap-bytes (u16/from-le-bytes b);
+
+////////////////////////////////////////////////////////////////////////////////
+// u32
+
+u32/from-be-bytes : array u8 4 -> u32;
+u32/from-be-bytes b = u32/swap-bytes (u32/from-le-bytes b);
