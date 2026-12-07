@@ -70,6 +70,8 @@ static int translate_key(unsigned short code) {
         return PLAT_KEY_RIGHT;
     case 53:
         return PLAT_KEY_ESCAPE;
+    case 49:
+        return PLAT_KEY_SPACE;
     default:
         return PLAT_KEY_UNKNOWN;
     }

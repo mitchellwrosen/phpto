@@ -350,6 +350,78 @@ Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natur
   }
 }
 
+// Reads a block for `Jpeg/decode-reduced`: only the DC, and the AC coefficients in zigzag positions below `wanted`
+// (1 for none, 5 for the three lowest, which are zigzag positions 1, 2 and 4) are kept in `natural`; the rest are read
+// past. The ones kept are the only ones in `natural` that the caller must set to 0 again.
+Jpeg/decode-block-reduced : {n : i64}. array u8 n, mut BitReader, Jpeg/Huffman, Jpeg/Huffman, array u8 64, mut i64, mut array f32 64, i64 -> unit;
+Jpeg/decode-block-reduced bytes reader dc-table ac-table quant-table dc-prediction natural wanted = {
+  if reader.bits-left < 32 {
+    BitReader/refill bytes (mut reader);
+  }
+  dc-category : u8 = Huffman/decode-symbol bytes (mut reader) dc-table;
+
+  set dc-prediction = dc-prediction + BitReader/receive-extend (mut reader) dc-category;
+  set natural[0] = cast! f32 (dc-prediction * cast i64 quant-table[0]);
+
+  #done : unit;
+  #done = {}
+
+  loop 1i64 \k = {
+    if k >= 64 {
+      #done;
+    }
+    if reader.bits-left < 32 {
+      BitReader/refill bytes (mut reader);
+    }
+    // Code and extra bits all in the next 9 bits: one lookup gives the run and the value. A value of 0 is the end of
+    // the block (run 0) or 16 zeros.
+    fast : u32 = ac-table.fast[cast! i64 (BitReader/peek reader 9)];
+    if fast != 0 {
+      BitReader/skip (mut reader) (cast! u8 (fast & 0xFF));
+      run : i64 = cast i64 ((fast >> 8) & 0xFF);
+      value : i64 = cast i64 (fast >> 16) - 256;
+      if value == 0 {
+        if run == 0 {
+          #done;
+        }
+        loop (k + 16);
+      }
+      position : i64 = k + run;
+      if position < 64 {
+        if (position < wanted) && (position != 3) {
+          set natural[zigzag[position]] = cast! f32 (value * cast i64 quant-table[position]);
+        }
+        loop (position + 1);
+      }
+      #done;
+    }
+    entry : u16 = ac-table.lookup[cast! i64 (BitReader/peek reader 9)];
+    symbol : u8 = if entry != 0 {
+      BitReader/skip (mut reader) (cast! u8 ((entry >> 8) & 0xF));
+      cast! u8 (entry & 0xFF)
+    } else {
+      Huffman/decode-symbol bytes (mut reader) ac-table
+    };
+    if symbol == 0x00 {
+      #done;
+    }
+    if symbol == 0xF0 {
+      loop (k + 16);
+    }
+    position : i64 = k + cast i64 (symbol >> 4);
+    // A run past the end of the block is corrupt data.
+    if position < 64 {
+      if (position < wanted) && (position != 3) {
+        value : i64 = BitReader/receive-extend (mut reader) (symbol & 0xF);
+        set natural[zigzag[position]] = cast! f32 (value * cast i64 quant-table[position]);
+      } else {
+        BitReader/skip (mut reader) (symbol & 0xF);
+      }
+      loop (position + 1);
+    }
+  }
+}
+
 Jpeg/idct : array f32 64, u8, mut array u8 64 -> unit;
 Jpeg/idct coefficients row-mask pixels = {
   mut rows : array f32 64 = array/repeat 0.0;
@@ -489,6 +561,69 @@ Jpeg/decode {m} jpeg colors bytes planes rgb = {
   ?/Done
 }
 
+// A smaller picture, with `scale` samples across and down for each 8 by 8 block: 1 makes it an eighth as wide and tall,
+// each block its average (the DC coefficient), and 2 makes it a quarter, from the four lowest coefficients of each block.
+// `planes` get a plane as wide as its blocks are across times `scale`, and `rgb` gets the picture, (width + step - 1) /
+// step across, where `step` is 8 / `scale`, and `colors` is for it. It is `TooBig` if a plane is too small for that.
+Jpeg/decode-reduced : {n : i64, m : i64, r : i64}. Jpeg/Header, Jpeg/Colors, i64, array u8 n, mut array (array u8 m) 3, mut array u8 r -> ?(TooBig | Done);
+Jpeg/decode-reduced {m} jpeg colors scale bytes planes rgb = {
+  #done : ?(TooBig | Done) -> ?(TooBig | Done);
+  #done x = x;
+
+  mut reader : BitReader = BitReader (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
+  mut dc-predictions : array i64 3 = array/repeat 0;
+  mut natural : array f32 64 = array/repeat 0.0;
+  wanted : i64 = if scale == 1 { 1 } else { 5 };
+
+  max-horizontal : i64 = Jpeg/max-horizontal jpeg;
+  max-vertical : i64 = Jpeg/max-vertical jpeg;
+  units-across : i64 = Jpeg/units-across jpeg;
+  units-down : i64 = Jpeg/units-down jpeg;
+  if (((units-across * max-horizontal) * (units-down * max-vertical)) * (scale * scale)) > m {
+    #done ?/TooBig;
+  }
+
+  for (0i64 ..< units-down) \unit-row = {
+    for (0i64 ..< units-across) \unit-column = {
+      for (0i64 ..< 3) \c = {
+        component : Jpeg/Component = jpeg.components[c];
+        scan-component : Jpeg/ScanComponent = jpeg.scan-components[c];
+        horizontal : i64 = cast i64 (component.sampling >> 4);
+        vertical : i64 = cast i64 (component.sampling & 0xF);
+        dc-table-id : i64 = cast i64 scan-component.dc-table-id;
+        ac-table-id : i64 = 2 + cast i64 scan-component.ac-table-id;
+        quant-table-id : i64 = cast i64 component.quant-table;
+        for (0i64 ..< (horizontal * vertical)) \i = {
+          set natural[1] = 0.0;
+          set natural[8] = 0.0;
+          set natural[9] = 0.0;
+          Jpeg/decode-block-reduced bytes (mut reader) jpeg.huffman-tables[dc-table-id] jpeg.huffman-tables[ac-table-id] jpeg.quant-tables[quant-table-id] (mut dc-predictions[c]) (mut natural) wanted;
+          plane-width : i64 = units-across * horizontal * scale;
+          for (0i64 ..< scale) \y = {
+            for (0i64 ..< scale) \x = {
+              row : i64 = (((unit-row * vertical) + (i / horizontal)) * scale) + y;
+              column : i64 = (((unit-column * horizontal) + (i % horizontal)) * scale) + x;
+              // The 2 by 2 samples are the block's lowest horizontal and vertical frequencies, added or taken away.
+              horizontal-sign : f32 = if x == 0 { 1.0 } else { -1.0 };
+              vertical-sign : f32 = if y == 0 { 1.0 } else { -1.0 };
+              value : f32 = if scale == 1 {
+                natural[0]
+              } else {
+                ((natural[0] + (horizontal-sign * natural[1])) + (vertical-sign * natural[8])) + ((horizontal-sign * vertical-sign) * natural[9])
+              };
+              set planes[c][(row * plane-width) + column] = Jpeg/clamp-byte ((value * 0.125) + 128.0);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Jpeg/to-rgb jpeg colors planes (mut rgb) 0 (((cast i64 jpeg.height) + ((8 / scale) - 1)) / (8 / scale));
+
+  ?/Done
+}
+
 Jpeg/clamp-byte : f32 -> u8;
 Jpeg/clamp-byte value = {
   rounded : f32 = f32/round value;
@@ -511,6 +646,7 @@ Jpeg/rgb-8 y cb cr red green blue = {
 
 // What `Jpeg/to-rgb` needs for every row, worked out once.
 Jpeg/Colors : type = data (
+  width : i64,
   horizontals : array i64 3,
   verticals : array i64 3,
   plane-widths : array i64 3,
@@ -521,12 +657,15 @@ Jpeg/Colors : type = data (
   blue-to-blue : array f32 256,
 );
 
-Jpeg/colors : Jpeg/Header -> ?(TooWide | Ok Jpeg/Colors);
-Jpeg/colors jpeg = {
+// For a picture with `scale` samples across and down for each 8 by 8 block: 8 is the whole photo, and `Jpeg/decode-reduced`
+// makes 1 or 2.
+Jpeg/colors : Jpeg/Header, i64 -> ?(TooWide | Ok Jpeg/Colors);
+Jpeg/colors jpeg scale = {
   #done : ?(TooWide | Ok Jpeg/Colors) -> ?(TooWide | Ok Jpeg/Colors);
   #done x = x;
 
-  width : i64 = cast i64 jpeg.width;
+  step : i64 = 8 / scale;
+  width : i64 = ((cast i64 jpeg.width) + (step - 1)) / step;
   max-horizontal : i64 = Jpeg/max-horizontal jpeg;
   units-across : i64 = Jpeg/units-across jpeg;
 
@@ -536,7 +675,7 @@ Jpeg/colors jpeg = {
   for (0i64 ..< 3) \c = {
     set horizontals[c] = cast i64 (jpeg.components[c].sampling >> 4);
     set verticals[c] = cast i64 (jpeg.components[c].sampling & 0xF);
-    set plane-widths[c] = (units-across * horizontals[c]) * 8;
+    set plane-widths[c] = (units-across * horizontals[c]) * scale;
   }
 
   // Which column of each plane each column of the image reads.
@@ -556,14 +695,14 @@ Jpeg/colors jpeg = {
   red-to-green : array f32 256 = array/from (\v = 0.714136 * (cast f32 (cast u8 v) - 128.0));
   blue-to-blue : array f32 256 = array/from (\v = 1.772 * (cast f32 (cast u8 v) - 128.0));
 
-  ?/Ok (Jpeg/Colors (horizontals, verticals, plane-widths, columns, red-to-red, blue-to-green, red-to-green, blue-to-blue))
+  ?/Ok (Jpeg/Colors (width, horizontals, verticals, plane-widths, columns, red-to-red, blue-to-green, red-to-green, blue-to-blue))
 }
 
 // Converts image rows `first-row` up to `end-row` to RGB. `planes` holds just those rows, so its first row is image
 // row `first-row`, which must be a whole number of units down.
 Jpeg/to-rgb : {m : i64, r : i64}. Jpeg/Header, Jpeg/Colors, array (array u8 m) 3, mut array u8 r, i64, i64 -> unit;
 Jpeg/to-rgb jpeg colors planes rgb first-row end-row = {
-  width : i64 = cast i64 jpeg.width;
+  width : i64 = colors.width;
   max-horizontal : i64 = Jpeg/max-horizontal jpeg;
   max-vertical : i64 = Jpeg/max-vertical jpeg;
 
@@ -886,9 +1025,10 @@ set-photo-path dir names name in-directory path = {
   }
 }
 
-load-photo : {k : i64, r : i64}. array u8 k, mut varray u8 16_777_216, mut array (array u8 131_072) 3, mut array u8 r -> ?(Failed | Ok (jpeg : Jpeg/Header, decode-ns : u64)) ! IO;
-load-photo path image-buf planes rgb = {
-  #done : ?(Failed | Ok (jpeg : Jpeg/Header, decode-ns : u64)) -> ?(Failed | Ok (jpeg : Jpeg/Header, decode-ns : u64));
+// `shrink` 1 decodes the whole picture, 4 a quarter as wide and tall and 8 an eighth (see `Jpeg/decode-reduced`).
+load-photo : {k : i64, r : i64}. array u8 k, i64, mut varray u8 16_777_216, mut array (array u8 131_072) 3, mut array (array u8 2_097_152) 3, mut array u8 r -> ?(Failed | Ok (width : i64, height : i64, decode-ns : u64)) ! IO;
+load-photo path shrink image-buf planes small-planes rgb = {
+  #done : ?(Failed | Ok (width : i64, height : i64, decode-ns : u64)) -> ?(Failed | Ok (width : i64, height : i64, decode-ns : u64));
   #done x = x;
 
   varray/clear (mut image-buf);
@@ -904,11 +1044,21 @@ load-photo path image-buf planes rgb = {
       #done ?/Failed;
     }
   }
-  Ok colors = Jpeg/colors jpeg else switch {
+  Ok colors = Jpeg/colors jpeg (8 / shrink) else switch {
     TooWide = {
       err-piece "too wide\n";
       #done ?/Failed;
     }
+  }
+  if shrink != 1 {
+    decode-start : u64 = now();
+    Done = Jpeg/decode-reduced jpeg colors (8 / shrink) image-buf[0 ..] (mut small-planes) (mut rgb) else switch {
+      TooBig = {
+        err-piece "too big\n";
+        #done ?/Failed;
+      }
+    }
+    #done (?/Ok (width = colors.width, height = ((cast i64 jpeg.height) + (shrink - 1)) / shrink, decode-ns = now() - decode-start));
   }
   decode-start : u64 = now();
   Done = Jpeg/decode jpeg colors image-buf[0 ..] (mut planes) (mut rgb) else switch {
@@ -917,7 +1067,25 @@ load-photo path image-buf planes rgb = {
       #done ?/Failed;
     }
   }
-  ?/Ok (jpeg = jpeg, decode-ns = now() - decode-start)
+  ?/Ok (width = cast i64 jpeg.width, height = cast i64 jpeg.height, decode-ns = now() - decode-start)
+}
+
+write-ppm : {r : i64}. i64, i64, array u8 r -> unit ! IO;
+write-ppm width height rgb = {
+  show "P6\n{width}\n{height}\n255\n" write-piece;
+  write-piece rgb[0 ..< ((width * height) * 3)];
+}
+
+log-photo : {n : i64}. array u8 n, i64, u64, u64 -> unit ! IO;
+log-photo path shrink decode-ns present-ns = {
+  write-piece "decoded ";
+  write-piece path;
+  when {
+    shrink == 8 = write-piece " (1/8)";
+    shrink == 4 = write-piece " (1/4)";
+    else write-piece " (full)";
+  }
+  show " in {decode-ns / 1_000_000} ms, shown in {present-ns / 1_000_000} ms\n" write-piece;
 }
 
 main : unit -> i64 ! IO;
@@ -981,51 +1149,79 @@ main _ = {
   mut image-buf : varray u8 16_777_216 = varray/empty();
   // One row of units of each plane: up to 8192 samples wide (what `Jpeg/colors` accepts), 16 rows tall.
   mut planes : array (array u8 131_072) 3 = array/repeat (array/repeat 0);
+  mut small-planes : array (array u8 2_097_152) 3 = array/repeat (array/repeat 0);
   mut rgb : array u8 72_000_000 = array/repeat 0;
+  // How much smaller than the photo the picture is, in each direction: 1 is the whole photo.
+  shrink : i64 = switch mode {
+    "ppm8" = 8;
+    "bench8" = 8;
+    "ppm4" = 4;
+    "bench4" = 4;
+    "" = 8;
+    else 1;
+  };
 
   set-photo-path filename names photos[0] in-directory (mut path);
-  Ok first = load-photo path[0 ..] (mut image-buf) (mut planes) (mut rgb) else switch {
+  Ok first = load-photo path[0 ..] shrink (mut image-buf) (mut planes) (mut small-planes) (mut rgb) else switch {
     Failed = {
       #exit-failure;
     }
   }
 
   switch mode {
-    "ppm" = {
-      pixel-bytes : i64 = ((cast i64 first.jpeg.width) * (cast i64 first.jpeg.height)) * 3;
-      show "P6\n{first.jpeg.width}\n{first.jpeg.height}\n255\n" write-piece;
-      write-piece rgb[0 ..< pixel-bytes];
-    }
+    "ppm" = write-ppm first.width first.height rgb;
+    "ppm8" = write-ppm first.width first.height rgb;
+    "ppm4" = write-ppm first.width first.height rgb;
     "bench" = {
+      show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
+    }
+    "bench8" = {
+      show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
+    }
+    "bench4" = {
       show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
     }
     "" = {
       plat/open-window 800 600 "phpto\u{0}";
-      plat/present rgb (cast i32 first.jpeg.width) (cast i32 first.jpeg.height);
+      present-start : u64 = now();
+      plat/present rgb (cast! i32 first.width) (cast! i32 first.height);
+      log-photo path[0 ..] shrink first.decode-ns (now() - present-start);
 
       mut event : array i32 4 = array/repeat 0;
-      loop 0i64 \index = {
+      loop 0i64 shrink \index current-shrink = {
         got : i32 = plat/poll-event (mut event);
         if got == 0 {
           _ = libc/usleep 10_000;
-          loop index;
+          loop index current-shrink;
         }
         kind : i32 = event[0];
         key : i32 = event[1];
-        if (kind == 1) && ((key == 1) || (key == 2)) {
-          step : i64 = if key == 2 { 1 } else { count - 1 };
-          next : i64 = (index + step) % count;
+        if (kind == 1) && ((key == 1) || (key == 2) || (key == 4)) {
+          next : i64 = when {
+            key == 1 = ((index + count) - 1) % count;
+            key == 2 = (index + 1) % count;
+            else index;
+          };
+          // Space goes from an eighth to a quarter to the whole photo and back.
+          next-shrink : i64 = when {
+            key != 4 = current-shrink;
+            current-shrink == 8 = 4;
+            current-shrink == 4 = 1;
+            else 8;
+          };
           set-photo-path filename names photos[next] in-directory (mut path);
-          Ok shown = load-photo path[0 ..] (mut image-buf) (mut planes) (mut rgb) else switch {
+          Ok shown = load-photo path[0 ..] next-shrink (mut image-buf) (mut planes) (mut small-planes) (mut rgb) else switch {
             Failed = {
               #exit-failure;
             }
           }
-          plat/present rgb (cast i32 shown.jpeg.width) (cast i32 shown.jpeg.height);
-          loop next;
+          next-present-start : u64 = now();
+          plat/present rgb (cast! i32 shown.width) (cast! i32 shown.height);
+          log-photo path[0 ..] next-shrink shown.decode-ns (now() - next-present-start);
+          loop next next-shrink;
         }
         if (kind != 6) && ((kind != 1) || (key != 3)) {
-          loop index;
+          loop index current-shrink;
         }
       }
     }

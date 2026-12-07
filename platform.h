@@ -17,6 +17,7 @@ enum {
     PLAT_KEY_LEFT,
     PLAT_KEY_RIGHT,
     PLAT_KEY_ESCAPE,
+    PLAT_KEY_SPACE,
 };
 
 typedef struct {
