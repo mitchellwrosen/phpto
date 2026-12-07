@@ -244,20 +244,36 @@ Jpeg/Header/parse {n} bytes = {
 }
 
 // `buffer` holds the next bits of the data, the next one at the top; `bits-left` of them are real.
-BitReader : type = data (
+Jpeg/Bits : type = data (
   pos : i64,
   buffer : u64,
   bits-left : u8,
 );
 
-// A 00 after an FF is stuffing, not data, and is skipped. At a real marker nothing more is loaded: `pos` stays on it.
-BitReader/refill : {n : i64}. array u8 n, mut BitReader -> unit;
-BitReader/refill bytes reader = {
+Jpeg/Bits/read-signed : mut Jpeg/Bits, u8 -> i64;
+Jpeg/Bits/read-signed reader size = {
+  // A valid file's size is at most 15; saying so lets the compiler drop the guards on the shifts below.
+  count : u8 = size & 0xF;
+  if count == 0 {
+    0
+  } else {
+    v : i64 = Jpeg/Bits/peek reader count;
+    top : i64 = Jpeg/Bits/peek reader 1;
+    Jpeg/Bits/skip (mut reader) count;
+    v -% ((top -% 1) & ((1i64 << count) -% 1))
+  }
+}
+
+// Loads bytes into the buffer until there is no room for another whole one.
+Jpeg/Bits/refill : {n : i64}. mut Jpeg/Bits, array u8 n -> unit;
+Jpeg/Bits/refill reader bytes = {
   loop {
     if reader.bits-left <= 56 {
       mut loaded : u64 = 0;
       if reader.pos < array/len bytes {
         byte : u8 = bytes[reader.pos];
+        // A data byte of FF is stored as FF 00: load the FF and skip the 00. At a marker (FF and then anything else) or
+        // the end of the data no byte is used up, and the buffer gets zero bits.
         when {
           byte != 0xFF = {
             set loaded = cast u64 byte;
@@ -276,35 +292,30 @@ BitReader/refill bytes reader = {
   }
 }
 
-BitReader/peek : BitReader, u8 -> u64;
-BitReader/peek reader count = reader.buffer >> (64 - count);
+Jpeg/Bits/peek : Jpeg/Bits, u8 -> i64;
+Jpeg/Bits/peek reader count = cast! i64 (reader.buffer >> (64 - count));
 
-BitReader/skip : mut BitReader, u8 -> unit;
-BitReader/skip reader count = {
+Jpeg/Bits/skip : mut Jpeg/Bits, u8 -> unit;
+Jpeg/Bits/skip reader count = {
   set reader.buffer = reader.buffer << count;
   set reader.bits-left = reader.bits-left -% count;
 }
 
-BitReader/read-bit : {n : i64}. array u8 n, mut BitReader -> u8;
-BitReader/read-bit bytes reader = {
-  if reader.bits-left == 0 {
-    BitReader/refill bytes (mut reader);
-  }
-  bit : u8 = cast! u8 (BitReader/peek reader 1);
-  BitReader/skip (mut reader) 1;
-  bit
-}
-
 // Puts each non-zero coefficient, dequantized, in `natural` (which is all zero beforehand) at its place in the block,
 // and sets the bit of its row in `row-mask`.
-Jpeg/decode-block : {n : i64}. array u8 n, mut BitReader, Jpeg/Huffman, Jpeg/Huffman, array u8 64, mut i64, mut array f32 64, mut u8 -> unit;
+Jpeg/decode-block : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Huffman, Jpeg/Huffman, array u8 64, mut i64, mut array f32 64, mut u8 -> unit;
 Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natural row-mask = {
   if reader.bits-left < 32 {
-    BitReader/refill bytes (mut reader);
+    Jpeg/Bits/refill (mut reader) bytes;
   }
-  dc-category : u8 = Huffman/decode-symbol bytes (mut reader) dc-table;
-
-  set dc-prediction = dc-prediction + BitReader/receive-extend (mut reader) dc-category;
+  dc : u16 = dc-table.dc-fast[Jpeg/Bits/peek reader 12];
+  if dc != 0 {
+    Jpeg/Bits/skip (mut reader) (cast! u8 (dc & 0xF));
+    set dc-prediction = dc-prediction + (cast i64 (dc >> 4) - 2048);
+  } else {
+    dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table;
+    set dc-prediction = dc-prediction + Jpeg/Bits/read-signed (mut reader) dc-size;
+  }
   set natural[0] = cast! f32 (dc-prediction * cast i64 quant-table[0]);
 
   #done : unit;
@@ -315,13 +326,13 @@ Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natur
       #done;
     }
     if reader.bits-left < 32 {
-      BitReader/refill bytes (mut reader);
+      Jpeg/Bits/refill (mut reader) bytes;
     }
     // Code and extra bits all in the next 9 bits: one lookup gives the run and the value. A value of 0 is the end of
     // the block (run 0) or 16 zeros.
-    fast : u32 = ac-table.fast[cast! i64 (BitReader/peek reader 9)];
+    fast : u32 = ac-table.fast[Jpeg/Bits/peek reader 9];
     if fast != 0 {
-      BitReader/skip (mut reader) (cast! u8 (fast & 0xFF));
+      Jpeg/Bits/skip (mut reader) (cast% u8 fast);
       run : i64 = cast i64 ((fast >> 8) & 0xFF);
       value : i64 = cast i64 (fast >> 16) - 256;
       if value == 0 {
@@ -338,12 +349,12 @@ Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natur
       }
       #done;
     }
-    entry : u16 = ac-table.lookup[cast! i64 (BitReader/peek reader 9)];
+    entry : u16 = ac-table.lookup[Jpeg/Bits/peek reader 9];
     symbol : u8 = if entry != 0 {
-      BitReader/skip (mut reader) (cast! u8 ((entry >> 8) & 0xF));
-      cast! u8 (entry & 0xFF)
+      Jpeg/Bits/skip (mut reader) (cast! u8 (entry >> 8));
+      cast% u8 entry
     } else {
-      Huffman/decode-symbol bytes (mut reader) ac-table
+      Jpeg/Huffman/decode-symbol (mut reader) ac-table
     };
     if symbol == 0x00 {
       #done;
@@ -354,7 +365,7 @@ Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natur
     position : i64 = k + cast i64 (symbol >> 4);
     // A run past the end of the block is corrupt data.
     if position < 64 {
-      value : i64 = BitReader/receive-extend (mut reader) (symbol & 0xF);
+      value : i64 = Jpeg/Bits/read-signed (mut reader) symbol;
       set natural[zigzag[position]] = cast! f32 (value * cast i64 quant-table[position]);
       set row-mask = row-mask | (1u8 << (cast u8 zigzag[position] >> 3));
       loop (position + 1);
@@ -365,14 +376,14 @@ Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natur
 // Reads a block for `Jpeg/decode-quarter`: only the DC and the three lowest AC coefficients (zigzag positions 1, 2 and 4,
 // which are `natural[1]`, `[8]` and `[9]`) are kept in `natural`; the rest are read past. Those three are the only ones the
 // caller must set to 0 again.
-Jpeg/decode-block-quarter : {n : i64}. array u8 n, mut BitReader, Jpeg/Huffman, Jpeg/Huffman, array u8 64, mut i64, mut array f32 64 -> unit;
+Jpeg/decode-block-quarter : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Huffman, Jpeg/Huffman, array u8 64, mut i64, mut array f32 64 -> unit;
 Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-prediction natural = {
   if reader.bits-left < 32 {
-    BitReader/refill bytes (mut reader);
+    Jpeg/Bits/refill (mut reader) bytes;
   }
-  dc-category : u8 = Huffman/decode-symbol bytes (mut reader) dc-table;
+  dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table;
 
-  set dc-prediction = dc-prediction + BitReader/receive-extend (mut reader) dc-category;
+  set dc-prediction = dc-prediction + Jpeg/Bits/read-signed (mut reader) dc-size;
   set natural[0] = cast! f32 (dc-prediction * cast i64 quant-table[0]);
 
   #done : unit;
@@ -383,15 +394,15 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
       #done;
     }
     if reader.bits-left < 32 {
-      BitReader/refill bytes (mut reader);
+      Jpeg/Bits/refill (mut reader) bytes;
     }
     // Past the coefficients that are kept, one or two symbols at a time are read past. Not from position 48 on: a symbol
     // moves at most 16 positions, and one that ends the block has no end-of-block symbol after it, so a second symbol
     // would be the next block's.
     if (k >= 5) && (k < 48) {
-      skipping : u16 = ac-table.skip[cast! i64 (BitReader/peek reader 12)];
+      skipping : u16 = ac-table.skip[Jpeg/Bits/peek reader 12];
       if skipping != 0 {
-        BitReader/skip (mut reader) (cast! u8 (skipping & 0xF));
+        Jpeg/Bits/skip (mut reader) (cast! u8 (skipping & 0xF));
         if (skipping & 0x400) != 0 {
           #done;
         }
@@ -400,9 +411,9 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
     }
     // Code and extra bits all in the next 9 bits: one lookup gives the run and the value. A value of 0 is the end of
     // the block (run 0) or 16 zeros.
-    fast : u32 = ac-table.fast[cast! i64 (BitReader/peek reader 9)];
+    fast : u32 = ac-table.fast[Jpeg/Bits/peek reader 9];
     if fast != 0 {
-      BitReader/skip (mut reader) (cast! u8 (fast & 0xFF));
+      Jpeg/Bits/skip (mut reader) (cast% u8 fast);
       run : i64 = cast i64 ((fast >> 8) & 0xFF);
       value : i64 = cast i64 (fast >> 16) - 256;
       if value == 0 {
@@ -420,12 +431,12 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
       }
       #done;
     }
-    entry : u16 = ac-table.lookup[cast! i64 (BitReader/peek reader 9)];
+    entry : u16 = ac-table.lookup[Jpeg/Bits/peek reader 9];
     symbol : u8 = if entry != 0 {
-      BitReader/skip (mut reader) (cast! u8 ((entry >> 8) & 0xF));
-      cast! u8 (entry & 0xFF)
+      Jpeg/Bits/skip (mut reader) (cast! u8 (entry >> 8));
+      cast% u8 entry
     } else {
-      Huffman/decode-symbol bytes (mut reader) ac-table
+      Jpeg/Huffman/decode-symbol (mut reader) ac-table
     };
     if symbol == 0x00 {
       #done;
@@ -437,10 +448,10 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
     // A run past the end of the block is corrupt data.
     if position < 64 {
       if (position < 5) && (position != 3) {
-        value : i64 = BitReader/receive-extend (mut reader) (symbol & 0xF);
+        value : i64 = Jpeg/Bits/read-signed (mut reader) symbol;
         set natural[zigzag[position]] = cast! f32 (value * cast i64 quant-table[position]);
       } else {
-        BitReader/skip (mut reader) (symbol & 0xF);
+        Jpeg/Bits/skip (mut reader) (symbol & 0xF);
       }
       loop (position + 1);
     }
@@ -519,7 +530,7 @@ Jpeg/units-down jpeg = {
 }
 
 // Decodes the next row of units into `planes`, from the top of them.
-Jpeg/decode-unit-row : {n : i64, m : i64}. Jpeg/Header, array u8 n, mut BitReader, mut array i64 3, mut array (array u8 m) 3 -> unit;
+Jpeg/decode-unit-row : {n : i64, m : i64}. Jpeg/Header, array u8 n, mut Jpeg/Bits, mut array i64 3, mut array (array u8 m) 3 -> unit;
 Jpeg/decode-unit-row jpeg bytes reader dc-predictions planes = {
   units-across : i64 = Jpeg/units-across jpeg;
   // `natural` is all zero at the start of each block: the rows that were used are zeroed again after the IDCT.
@@ -564,7 +575,7 @@ Jpeg/decode {m} jpeg colors bytes planes rgb = {
   #done : ?(TooBig | Done) -> ?(TooBig | Done);
   #done x = x;
 
-  mut reader : BitReader = BitReader (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
+  mut reader : Jpeg/Bits = Jpeg/Bits (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
   mut dc-predictions : array i64 3 = array/repeat 0;
 
   height : i64 = cast i64 jpeg.height;
@@ -588,18 +599,18 @@ Jpeg/decode {m} jpeg colors bytes planes rgb = {
 
 // Reads a block for `Jpeg/decode-eighth`: its DC coefficient is added to `dc-prediction` (the coefficient before the
 // quantization table), and its AC coefficients are read past.
-Jpeg/read-dc : {n : i64}. array u8 n, mut BitReader, Jpeg/Huffman, Jpeg/Huffman, mut i64 -> unit;
+Jpeg/read-dc : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Huffman, Jpeg/Huffman, mut i64 -> unit;
 Jpeg/read-dc bytes reader dc-table ac-table dc-prediction = {
   if reader.bits-left < 32 {
-    BitReader/refill bytes (mut reader);
+    Jpeg/Bits/refill (mut reader) bytes;
   }
-  dc : u16 = dc-table.dc-fast[cast! i64 (BitReader/peek reader 12)];
+  dc : u16 = dc-table.dc-fast[Jpeg/Bits/peek reader 12];
   if dc != 0 {
-    BitReader/skip (mut reader) (cast! u8 (dc & 0xF));
+    Jpeg/Bits/skip (mut reader) (cast! u8 (dc & 0xF));
     set dc-prediction = dc-prediction + (cast i64 (dc >> 4) - 2048);
   } else {
-    dc-category : u8 = Huffman/decode-symbol bytes (mut reader) dc-table;
-    set dc-prediction = dc-prediction + BitReader/receive-extend (mut reader) dc-category;
+    dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table;
+    set dc-prediction = dc-prediction + Jpeg/Bits/read-signed (mut reader) dc-size;
   }
 
   #done : unit;
@@ -610,22 +621,22 @@ Jpeg/read-dc bytes reader dc-table ac-table dc-prediction = {
       #done;
     }
     if reader.bits-left < 32 {
-      BitReader/refill bytes (mut reader);
+      Jpeg/Bits/refill (mut reader) bytes;
     }
     // One or two symbols at a time, as in `Jpeg/decode-block-quarter`.
     if k < 48 {
-      skipping : u16 = ac-table.skip[cast! i64 (BitReader/peek reader 12)];
+      skipping : u16 = ac-table.skip[Jpeg/Bits/peek reader 12];
       if skipping != 0 {
-        BitReader/skip (mut reader) (cast! u8 (skipping & 0xF));
+        Jpeg/Bits/skip (mut reader) (cast! u8 (skipping & 0xF));
         if (skipping & 0x400) != 0 {
           #done;
         }
         loop (k + cast i64 ((skipping >> 4) & 0x3F));
       }
     }
-    fast : u32 = ac-table.fast[cast! i64 (BitReader/peek reader 9)];
+    fast : u32 = ac-table.fast[Jpeg/Bits/peek reader 9];
     if fast != 0 {
-      BitReader/skip (mut reader) (cast! u8 (fast & 0xFF));
+      Jpeg/Bits/skip (mut reader) (cast% u8 fast);
       run : i64 = cast i64 ((fast >> 8) & 0xFF);
       if (cast i64 (fast >> 16) - 256) == 0 {
         if run == 0 {
@@ -635,12 +646,12 @@ Jpeg/read-dc bytes reader dc-table ac-table dc-prediction = {
       }
       loop (k + run + 1);
     }
-    entry : u16 = ac-table.lookup[cast! i64 (BitReader/peek reader 9)];
+    entry : u16 = ac-table.lookup[Jpeg/Bits/peek reader 9];
     symbol : u8 = if entry != 0 {
-      BitReader/skip (mut reader) (cast! u8 ((entry >> 8) & 0xF));
-      cast! u8 (entry & 0xFF)
+      Jpeg/Bits/skip (mut reader) (cast! u8 (entry >> 8));
+      cast% u8 entry
     } else {
-      Huffman/decode-symbol bytes (mut reader) ac-table
+      Jpeg/Huffman/decode-symbol (mut reader) ac-table
     };
     if symbol == 0x00 {
       #done;
@@ -648,7 +659,7 @@ Jpeg/read-dc bytes reader dc-table ac-table dc-prediction = {
     if symbol == 0xF0 {
       loop (k + 16);
     }
-    BitReader/skip (mut reader) (symbol & 0xF);
+    Jpeg/Bits/skip (mut reader) (symbol & 0xF);
     loop (k + cast i64 (symbol >> 4) + 1);
   }
 }
@@ -661,7 +672,7 @@ Jpeg/decode-eighth {m} jpeg colors bytes planes rgb = {
   #done : ?(TooBig | Done) -> ?(TooBig | Done);
   #done x = x;
 
-  mut reader : BitReader = BitReader (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
+  mut reader : Jpeg/Bits = Jpeg/Bits (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
   mut dc-predictions : array i64 3 = array/repeat 0;
 
   units-across : i64 = Jpeg/units-across jpeg;
@@ -710,7 +721,7 @@ Jpeg/decode-quarter {m} jpeg colors bytes planes rgb = {
   #done : ?(TooBig | Done) -> ?(TooBig | Done);
   #done x = x;
 
-  mut reader : BitReader = BitReader (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
+  mut reader : Jpeg/Bits = Jpeg/Bits (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
   mut dc-predictions : array i64 3 = array/repeat 0;
   mut natural : array f32 64 = array/repeat 0.0;
 
@@ -769,9 +780,9 @@ Jpeg/clamp-byte value = {
 
 Jpeg/rgb-8 : array u8 8, array u8 8, array u8 8, mut array u8 8, mut array u8 8, mut array u8 8 -> unit;
 Jpeg/rgb-8 y cb cr red green blue = {
-  luma : array f32 8 = i32s/to-nearest-f32 (cast (array i32 8) (cast (array u16 8) y));
-  blue-diff : array f32 8 = i32s/to-nearest-f32 (cast (array i32 8) (cast (array u16 8) cb)) - 128.0;
-  red-diff : array f32 8 = i32s/to-nearest-f32 (cast (array i32 8) (cast (array u16 8) cr)) - 128.0;
+  luma : array f32 8 = cast (array f32 8) y;
+  blue-diff : array f32 8 = cast (array f32 8) cb - 128.0;
+  red-diff : array f32 8 = cast (array f32 8) cr - 128.0;
   set red = f32s/round-clamp-u8 (f32s/scale-add! red-diff 1.402 luma);
   set green = f32s/round-clamp-u8 (f32s/scale-add! red-diff -0.714136 (f32s/scale-add! blue-diff -0.344136 luma));
   set blue = f32s/round-clamp-u8 (f32s/scale-add! blue-diff 1.772 luma);
@@ -931,11 +942,11 @@ Jpeg/Huffman/build-dc-fast : mut Jpeg/Huffman -> unit;
 Jpeg/Huffman/build-dc-fast table = {
   for (0i64 ..< 4096) \i = {
     entry : u16 = table.lookup[i >> 3];
-    length : u8 = cast! u8 (entry >> 8);
-    size : u8 = cast! u8 (entry & 0xFF);
+    length : u8 = cast% u8 (entry >> 8);
+    size : u8 = cast% u8 entry;
     if (entry != 0) && (size <= 11) && ((length + size) <= 12) {
       extra : i64 = (i >> (12 - (length + size))) & ((1i64 << size) - 1);
-      // As in `receive-extend`.
+      // As in `read-signed`.
       difference : i64 = when {
         size == 0 = 0;
         (extra >> (size - 1)) == 1 = extra;
@@ -958,9 +969,10 @@ Jpeg/Huffman/build-skip table = {
       if (first-step & 0x400) == 0 {
         rest : i64 = (i << cast! u8 first-bits) & 0xFFF;
         second : u32 = table.fast[rest >> 3];
-        if (second != 0) && ((first-bits + cast! u16 (second & 0xFF)) <= 12) {
+        second-bits : u16 = cast! u16 (second & 0xFF);
+        if (second != 0) && ((first-bits + second-bits) <= 12) {
           second-step : u16 = Jpeg/Huffman/fast-advance second;
-          set entry = (first-bits + cast! u16 (second & 0xFF)) | (((first-step & 0x3F0) + (second-step & 0x3F0)) | (second-step & 0x400));
+          set entry = (first-bits + second-bits) | (((first-step & 0x3F0) + (second-step & 0x3F0)) | (second-step & 0x400));
         }
       }
       set table.skip[i] = entry;
@@ -972,8 +984,8 @@ Jpeg/Huffman/build-fast : mut Jpeg/Huffman -> unit;
 Jpeg/Huffman/build-fast table = {
   for (0i64 ..< 512) \i = {
     entry : u16 = table.lookup[i];
-    length : u8 = cast! u8 (entry >> 8);
-    symbol : u8 = cast! u8 (entry & 0xFF);
+    length : u8 = cast% u8 (entry >> 8);
+    symbol : u8 = cast% u8 entry;
     size : u8 = symbol & 0xF;
     // A coefficient, the end of the block (00) or 16 zeros (F0).
     if (entry != 0)
@@ -982,7 +994,7 @@ Jpeg/Huffman/build-fast table = {
         || (symbol == 0xF0))
       && ((length + size) <= 9) {
       extra : i64 = (i >> (9 - (length + size))) & ((1i64 << size) - 1);
-      // As in `receive-extend`.
+      // As in `read-signed`.
       value : i64 = when {
         size == 0 = 0;
         (extra >> (size - 1)) == 1 = extra;
@@ -995,24 +1007,26 @@ Jpeg/Huffman/build-fast table = {
   }
 }
 
-Huffman/decode-symbol : {n : i64}. array u8 n, mut BitReader, Jpeg/Huffman -> u8;
-Huffman/decode-symbol bytes reader table = {
+// At least 16 bits must be in the reader: no code is longer.
+Jpeg/Huffman/decode-symbol : mut Jpeg/Bits, Jpeg/Huffman -> u8;
+Jpeg/Huffman/decode-symbol reader table = {
   #done : u8 -> u8;
   #done n = n;
 
-  entry : u16 = table.lookup[cast! i64 (BitReader/peek reader 9)];
+  entry : u16 = table.lookup[Jpeg/Bits/peek reader 9];
   if entry != 0 {
-    BitReader/skip (mut reader) (cast! u8 ((entry >> 8) & 0xF));
-    #done (cast! u8 (entry & 0xFF));
+    Jpeg/Bits/skip (mut reader) (cast! u8 (entry >> 8));
+    #done (cast% u8 entry);
   }
 
   // A longer code, a bit at a time.
   mut code : i64 = 0;
   mut first : i64 = 0;
   mut index : i64 = 0;
-  along (1u8 ..= 16) \L = {
-    set code = (code << 1) | cast i64 (BitReader/read-bit bytes (mut reader));
-    count : i64 = cast i64 table.counts[cast i64 L - 1];
+  along (1i64 ..= 16) \length = {
+    set code = (code << 1) | Jpeg/Bits/peek reader 1;
+    Jpeg/Bits/skip (mut reader) 1;
+    count : i64 = cast i64 table.counts[length - 1];
     if (code - first) < count {
       #done table.symbols[index + (code - first)];
     }
@@ -1021,20 +1035,6 @@ Huffman/decode-symbol bytes reader table = {
   } else {
     // todo make this honest later
     0
-  }
-}
-
-BitReader/receive-extend : mut BitReader, u8 -> i64;
-BitReader/receive-extend reader category = {
-  // A valid file's category is at most 15; saying so lets the compiler drop the guards on the shifts below.
-  count : u8 = category & 0xF;
-  if count == 0 {
-    0
-  } else {
-    v : i64 = cast! i64 (BitReader/peek reader count);
-    top : i64 = cast! i64 (reader.buffer >> 63);
-    BitReader/skip (mut reader) count;
-    v -% ((top -% 1) & ((1i64 << count) -% 1))
   }
 }
 
@@ -1049,12 +1049,12 @@ libc/nanoseconds clock = extern clock_gettime_nsec_np clock;
 now : unit -> u64;
 now _ = libc/nanoseconds 8;
 
-libc/write : {n : i64}. i32, array u8 n, u64 -> i64 ! IO;
+libc/write : {n : i64}. i32, array u8 n, i64 -> i64 ! IO;
 libc/write {n} fd bytes count = extern write fd bytes count;
 
 err-piece : {m : i64}. array u8 m -> unit ! IO;
 err-piece {m} piece = {
-  _ = libc/write 2 piece (cast! u64 m);
+  _ = libc/write 2 piece m;
 }
 
 plat/open-window : {n : i64}. i32, i32, array u8 n -> unit ! IO;
@@ -1071,7 +1071,7 @@ libc/usleep microseconds = extern usleep microseconds;
 
 write-piece : {m : i64}. array u8 m -> unit ! IO;
 write-piece {m} piece = {
-  _ = libc/write 1 piece (cast! u64 m);
+  _ = libc/write 1 piece m;
 }
 
 // The directory calls are the 64-bit-inode ones of macOS: a directory entry there has its length of name at byte 18 (2
@@ -1085,7 +1085,7 @@ libc/readdir directory = extern readdir$INODE64 directory;
 libc/closedir : u64 -> i32 ! IO;
 libc/closedir directory = extern closedir directory;
 
-libc/read-memory : {n : i64}. mut array u8 n, u64, u64 -> u64 ! IO;
+libc/read-memory : {n : i64}. mut array u8 n, u64, i64 -> u64 ! IO;
 libc/read-memory into from count = extern memcpy into from count;
 
 // If `path` is a directory, writes the names of its regular files into `out`, each followed by a 0, and returns how many
@@ -1123,7 +1123,7 @@ plat/list-dir {n, m} path out = {
       #done -1;
     }
     mut name : array u8 256 = array/repeat 0;
-    _ = libc/read-memory (mut name) (entry + 21) (cast! u64 name-len);
+    _ = libc/read-memory (mut name) (entry + 21) name-len;
     for (0 ..< name-len) \i = {
       set out[used + i] = name[i];
     }
