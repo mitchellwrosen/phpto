@@ -30,7 +30,8 @@ void plat_open_window(int w, int h, const char *title);
 // Returns 1 and fills *out if an event was pending, else 0. Never blocks.
 int plat_poll_event(PlatEvent *out);
 
-// Show a w*h RGBA (4 bytes per pixel) buffer in the window.
-void plat_present(const unsigned char *rgba, int w, int h);
+// Show a w*h RGB (3 bytes per pixel, no alpha) buffer in the window. The buffer is not copied: it must stay as it is
+// until the next call, or the end of the program.
+void plat_present(const unsigned char *rgb, int w, int h);
 
 #endif

@@ -469,7 +469,6 @@ Jpeg/decode {m} jpeg colors bytes planes rgb = {
 
   mut reader : BitReader = BitReader (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
   mut dc-predictions : array i64 3 = array/repeat 0;
-  decode-start : u64 = now();
 
   height : i64 = cast i64 jpeg.height;
   unit-width : i64 = 8 * Jpeg/max-horizontal jpeg;
@@ -486,8 +485,6 @@ Jpeg/decode {m} jpeg colors bytes planes rgb = {
     end : i64 = if (first + unit-height) < height { first + unit-height } else { height };
     Jpeg/to-rgb jpeg colors planes (mut rgb) first end;
   }
-
-  log-time "decode, all" decode-start now();
 
   ?/Done
 }
@@ -734,15 +731,193 @@ err-piece {m} piece = {
   _ = libc/write 2 piece (cast! u64 m);
 }
 
-log-time : {n : i64}. array u8 n, u64, u64 -> unit ! IO;
-log-time label start finish = {
-  err-piece label;
-  show ": {(finish - start) / 1_000_000} ms\n" err-piece;
-}
+plat/open-window : {n : i64}. i32, i32, array u8 n -> unit ! IO;
+plat/open-window {n} w h title = extern plat_open_window w h title;
+
+plat/poll-event : mut array i32 4 -> i32 ! IO;
+plat/poll-event event = extern plat_poll_event event;
+
+plat/present : {n : i64}. array u8 n, i32, i32 -> unit ! IO;
+plat/present {n} rgb w h = extern plat_present rgb w h;
+
+libc/usleep : u32 -> i32 ! IO;
+libc/usleep microseconds = extern usleep microseconds;
 
 write-piece : {m : i64}. array u8 m -> unit ! IO;
 write-piece {m} piece = {
   _ = libc/write 1 piece (cast! u64 m);
+}
+
+// The directory calls are the 64-bit-inode ones of macOS: a directory entry there has its length of name at byte 18 (2
+// bytes), its type at byte 20 (8 is a regular file) and its name at byte 21.
+libc/opendir : {n : i64}. array u8 n -> u64 ! IO;
+libc/opendir path = extern opendir$INODE64 path;
+
+libc/readdir : u64 -> u64 ! IO;
+libc/readdir directory = extern readdir$INODE64 directory;
+
+libc/closedir : u64 -> i32 ! IO;
+libc/closedir directory = extern closedir directory;
+
+libc/read-memory : {n : i64}. mut array u8 n, u64, u64 -> u64 ! IO;
+libc/read-memory into from count = extern memcpy into from count;
+
+// If `path` is a directory, writes the names of its regular files into `out`, each followed by a 0, and returns how many
+// bytes that is, or -1 if it is not a directory or the names do not fit.
+plat/list-dir : {n : i64, m : i64}. array u8 n, mut array u8 m -> i64 ! IO;
+plat/list-dir {n, m} path out = {
+  #done : i64 -> i64;
+  #done used = used;
+
+  mut path-zero : varray u8 4096 = varray/empty();
+  if n >= 4096 {
+    #done -1;
+  }
+  varray/append! (mut path-zero) path;
+  varray/push! (mut path-zero) 0;
+
+  directory : u64 = libc/opendir path-zero[0 ..];
+  if directory == 0 {
+    #done -1;
+  }
+  loop 0i64 \used = {
+    entry : u64 = libc/readdir directory;
+    if entry == 0 {
+      _ = libc/closedir directory;
+      #done used;
+    }
+    mut header : array u8 24 = array/repeat 0;
+    _ = libc/read-memory (mut header) entry 21;
+    name-len : i64 = (cast i64 header[18]) + ((cast i64 header[19]) * 256);
+    if header[20] != 8 {
+      loop used;
+    }
+    if (used + name-len + 1) > m {
+      _ = libc/closedir directory;
+      #done -1;
+    }
+    mut name : array u8 256 = array/repeat 0;
+    _ = libc/read-memory (mut name) (entry + 21) (cast! u64 name-len);
+    for (0 ..< name-len) \i = {
+      set out[used + i] = name[i];
+    }
+    loop (used + name-len + 1);
+  }
+}
+
+has-suffix-ignoring-case : {n : i64, m : i64}. array u8 n, array u8 m -> bool;
+has-suffix-ignoring-case word suffix = {
+  #done : bool -> bool;
+  #done found = found;
+
+  start : i64 = (array/len word) - (array/len suffix);
+  if start < 0 {
+    #done false;
+  }
+  along (0 ..< array/len suffix) \i = {
+    if (word[start + i] | 32) != suffix[i] {
+      #done false;
+    }
+  } else {
+    true
+  }
+}
+
+is-jpeg-name : {n : i64}. array u8 n -> bool;
+is-jpeg-name name = has-suffix-ignoring-case name ".jpg" || has-suffix-ignoring-case name ".jpeg";
+
+name-before : {n : i64}. array u8 n, (start : i64, len : i64), (start : i64, len : i64) -> bool;
+name-before names a b = {
+  #done : bool -> bool;
+  #done before = before;
+
+  along (0 ..< (if a.len < b.len { a.len } else { b.len })) \i = {
+    if names[a.start + i] != names[b.start + i] {
+      #done (names[a.start + i] < names[b.start + i]);
+    }
+  } else {
+    a.len < b.len
+  }
+}
+
+// Moves the photo at `root` down until neither of its two children (at 2 * root + 1 and 2 * root + 2, among the first
+// `end`) comes after it.
+sift-down : {n : i64, m : i64}. array u8 n, mut varray (start : i64, len : i64) m, i64, i64 -> unit;
+sift-down names photos root end = {
+  loop root \parent = {
+    left : i64 = (2 * parent) + 1;
+    if left < end {
+      child : i64 = if ((left + 1) < end) && name-before names photos[left] photos[left + 1] { left + 1 } else { left };
+      if name-before names photos[parent] photos[child] {
+        moved : (start : i64, len : i64) = photos[parent];
+        set photos[parent] = photos[child];
+        set photos[child] = moved;
+        loop child;
+      }
+    }
+  }
+}
+
+// Heapsort, by name.
+sort-photos : {n : i64, m : i64}. array u8 n, mut varray (start : i64, len : i64) m -> unit;
+sort-photos names photos = {
+  count : i64 = varray/len photos;
+  for (0 ..< (count / 2)) \k = {
+    sift-down names (mut photos) ((count / 2) - 1 - k) count;
+  }
+  for (1 ..< count) \k = {
+    last : i64 = count - k;
+    largest : (start : i64, len : i64) = photos[0];
+    set photos[0] = photos[last];
+    set photos[last] = largest;
+    sift-down names (mut photos) 0 last;
+  }
+}
+
+// Fills `path` with the path of photo number `index`: its name inside the directory `dir`, or `dir` itself when it is
+// the photo.
+set-photo-path : {n : i64, m : i64}. array u8 n, array u8 m, (start : i64, len : i64), bool, mut varray u8 4096 -> unit;
+set-photo-path dir names name in-directory path = {
+  varray/clear (mut path);
+  varray/append! (mut path) dir;
+  if in-directory {
+    varray/push! (mut path) 47;
+    varray/append! (mut path) names[name.start ..< (name.start + name.len)];
+  }
+}
+
+load-photo : {k : i64, r : i64}. array u8 k, mut varray u8 16_777_216, mut array (array u8 131_072) 3, mut array u8 r -> ?(Failed | Ok (jpeg : Jpeg/Header, decode-ns : u64)) ! IO;
+load-photo path image-buf planes rgb = {
+  #done : ?(Failed | Ok (jpeg : Jpeg/Header, decode-ns : u64)) -> ?(Failed | Ok (jpeg : Jpeg/Header, decode-ns : u64));
+  #done x = x;
+
+  varray/clear (mut image-buf);
+  file/read-all! path (mut image-buf);
+
+  Ok jpeg = Jpeg/Header/parse image-buf[0 ..] else switch {
+    Bad = {
+      err-piece "bad\n";
+      #done ?/Failed;
+    }
+    Unsupported = {
+      err-piece "unsupported\n";
+      #done ?/Failed;
+    }
+  }
+  Ok colors = Jpeg/colors jpeg else switch {
+    TooWide = {
+      err-piece "too wide\n";
+      #done ?/Failed;
+    }
+  }
+  decode-start : u64 = now();
+  Done = Jpeg/decode jpeg colors image-buf[0 ..] (mut planes) (mut rgb) else switch {
+    TooBig = {
+      err-piece "too big\n";
+      #done ?/Failed;
+    }
+  }
+  ?/Ok (jpeg = jpeg, decode-ns = now() - decode-start)
 }
 
 main : unit -> i64 ! IO;
@@ -759,44 +934,105 @@ main _ = {
   };
 
   if varray/len args-spans < 2 {
+    err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | bench]\n";
     #exit-failure;
   }
+
+  mode-span : (start : i64, len : i64) = if varray/len args-spans > 2 { args-spans[2] } else { (start = 0, len = 0) };
+  mode : {mode-len : i64}. array u8 mode-len = args[mode-span.start ..< (mode-span.start + mode-span.len)];
 
   filename-span : (start : i64, len : i64) = args-spans[1];
   filename : {filename-len : i64}. array u8 filename-len = args[filename-span.start ..< (filename-span.start + filename-span.len)];
 
-  mut image-buf : varray u8 16_777_216 = varray/empty();
-  file/read-all! filename (mut image-buf);
+  mut names : array u8 1_048_576 = array/repeat 0;
+  names-len : i64 = plat/list-dir filename (mut names);
+  in-directory : bool = names-len >= 0;
 
-  Ok jpeg = Jpeg/Header/parse image-buf[0 ..] else switch {
-    Bad = {
-      write-piece "bad\n";
-      #exit-failure;
+  // The photos: the names in `names` that end in .jpg or .jpeg, or just the file named.
+  photos : varray (start : i64, len : i64) 16_384 = {
+    mut photos : varray (start : i64, len : i64) 16_384 = varray/empty();
+    if in-directory {
+      loop 0i64 \start = {
+        if start < names-len {
+          len : i64 = {
+            loop start \end = {
+              if names[end] == 0 { end - start } else { loop (end + 1) }
+            }
+          };
+          if is-jpeg-name names[start ..< (start + len)] {
+            varray/push! (mut photos) (start = start, len = len);
+          }
+          loop (start + len + 1);
+        }
+      }
+    } else {
+      varray/push! (mut photos) (start = 0, len = 0);
     }
-    Unsupported = {
-      write-piece "unsupported\n";
-      #exit-failure;
-    }
+    sort-photos names (mut photos);
+    photos
+  };
+  count : i64 = varray/len photos;
+  if count == 0 {
+    err-piece "no jpegs in directory\n";
+    #exit-failure;
   }
+
+  mut path : varray u8 4096 = varray/empty();
+  mut image-buf : varray u8 16_777_216 = varray/empty();
   // One row of units of each plane: up to 8192 samples wide (what `Jpeg/colors` accepts), 16 rows tall.
   mut planes : array (array u8 131_072) 3 = array/repeat (array/repeat 0);
   mut rgb : array u8 72_000_000 = array/repeat 0;
-  Ok colors = Jpeg/colors jpeg else switch {
-    TooWide = {
-      write-piece "too wide\n";
+
+  set-photo-path filename names photos[0] in-directory (mut path);
+  Ok first = load-photo path[0 ..] (mut image-buf) (mut planes) (mut rgb) else switch {
+    Failed = {
       #exit-failure;
     }
   }
-  Done = Jpeg/decode jpeg colors image-buf[0 ..] (mut planes) (mut rgb) else switch {
-    TooBig = {
-      write-piece "too big\n";
+
+  switch mode {
+    "ppm" = {
+      pixel-bytes : i64 = ((cast i64 first.jpeg.width) * (cast i64 first.jpeg.height)) * 3;
+      show "P6\n{first.jpeg.width}\n{first.jpeg.height}\n255\n" write-piece;
+      write-piece rgb[0 ..< pixel-bytes];
+    }
+    "bench" = {
+      show "decode: {first.decode-ns / 1_000_000} ms\n" write-piece;
+    }
+    "" = {
+      plat/open-window 800 600 "phpto\u{0}";
+      plat/present rgb (cast i32 first.jpeg.width) (cast i32 first.jpeg.height);
+
+      mut event : array i32 4 = array/repeat 0;
+      loop 0i64 \index = {
+        got : i32 = plat/poll-event (mut event);
+        if got == 0 {
+          _ = libc/usleep 10_000;
+          loop index;
+        }
+        kind : i32 = event[0];
+        key : i32 = event[1];
+        if (kind == 1) && ((key == 1) || (key == 2)) {
+          step : i64 = if key == 2 { 1 } else { count - 1 };
+          next : i64 = (index + step) % count;
+          set-photo-path filename names photos[next] in-directory (mut path);
+          Ok shown = load-photo path[0 ..] (mut image-buf) (mut planes) (mut rgb) else switch {
+            Failed = {
+              #exit-failure;
+            }
+          }
+          plat/present rgb (cast i32 shown.jpeg.width) (cast i32 shown.jpeg.height);
+          loop next;
+        }
+        if (kind != 6) && ((kind != 1) || (key != 3)) {
+          loop index;
+        }
+      }
+    }
+    else {
+      err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | bench]\n";
       #exit-failure;
     }
-  }
-  // With a second argument, also write the image as a PPM.
-  if varray/len args-spans > 2 {
-    show "P6\n{jpeg.width}\n{jpeg.height}\n255\n" write-piece;
-    write-piece rgb[0 ..< ((cast i64 jpeg.width * cast i64 jpeg.height) * 3)];
   }
 
   0

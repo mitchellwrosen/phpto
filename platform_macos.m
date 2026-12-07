@@ -139,13 +139,13 @@ int plat_poll_event(PlatEvent *out) {
     return 0;
 }
 
-void plat_present(const unsigned char *rgba, int w, int h) {
-    CFDataRef data = CFDataCreate(NULL, rgba, (CFIndex)w * h * 4);
+void plat_present(const unsigned char *rgb, int w, int h) {
+    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, rgb, (CFIndex)w * h * 3, kCFAllocatorNull);
     CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGImageRef image =
-        CGImageCreate(w, h, 8, 32, (size_t)w * 4, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrderDefault,
-                      provider, NULL, false, kCGRenderingIntentDefault);
+        CGImageCreate(w, h, 8, 24, (size_t)w * 3, space, kCGImageAlphaNone | kCGBitmapByteOrderDefault, provider, NULL,
+                      false, kCGRenderingIntentDefault);
     [[[g_window contentView] layer] setContents:(__bridge id)image];
     [CATransaction flush];
 

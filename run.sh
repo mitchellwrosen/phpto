@@ -2,4 +2,4 @@
 
 set -e
 
-./build.sh && ./phpto
+./build.sh && ./phpto "$@"
