@@ -8,7 +8,6 @@ static BOOL g_focus_lost;
 
 static int g_last_h;
 static int g_last_w;
-static int g_last_scale; // 0 until the first SCALE event has been given
 
 @interface PlatDelegate : NSObject <NSWindowDelegate>
 @end
@@ -96,13 +95,6 @@ int plat_poll_event(PlatEvent *out) {
     if (g_focus_lost) {
         g_focus_lost = NO;
         *out = (PlatEvent){PLAT_EVENT_FOCUS_LOST, 0, 0, 0};
-        return 1;
-    }
-
-    int scale = (int)lround([g_window backingScaleFactor]);
-    if (scale != g_last_scale) {
-        g_last_scale = scale;
-        *out = (PlatEvent){PLAT_EVENT_SCALE, 0, scale, 0};
         return 1;
     }
 

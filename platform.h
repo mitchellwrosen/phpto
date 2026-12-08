@@ -9,7 +9,6 @@ enum {
     PLAT_EVENT_CLICK,
     PLAT_EVENT_RESIZE,
     PLAT_EVENT_QUIT,
-    PLAT_EVENT_SCALE, // x is how many pixels make a point on the display the window is on (1 or 2)
     PLAT_EVENT_FOCUS_LOST, // the window is no longer the one keys go to; a key pressed in it may be let go of elsewhere
 };
 
@@ -27,14 +26,12 @@ enum {
 typedef struct {
     int kind; // PLAT_EVENT_*
     int key;  // key code, for key events
-    int x, y; // mouse position, or new size for RESIZE; for KEY_DOWN, x is 1 if the key is repeating from being held;
-              // for SCALE, x is the scale
+    int x, y; // mouse position, or new size for RESIZE; for KEY_DOWN, x is 1 if the key is repeating from being held
 } PlatEvent;
 
 void plat_open_window(int w, int h, const char *title);
 
-// Returns 1 and fills *out if an event was pending, else 0. Never blocks. The first call after the window is open gives
-// a SCALE event, and another comes when the window moves to a display with a different scale.
+// Returns 1 and fills *out if an event was pending, else 0. Never blocks.
 int plat_poll_event(PlatEvent *out);
 
 // ---- Stickers: pixels are handed over once, and the window is described by a list. ----

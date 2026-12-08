@@ -1,11 +1,69 @@
+// What the program is asked to do, from the name of its mode: the window, a list of the thumbnails of a directory, or to
+// decode the first photo as the mode's view and write it as a PPM or only say how long that took.
+Mode : type = data ?(
+  | Decode Mode/Decoding
+  | Thumbnails
+  | Window
+  | Unknown
+);
+
+Mode/Output : type = data ?(
+  | Bench
+  | Ppm
+);
+
+Mode/Decoding : type = data (
+  output : Mode/Output,
+  view : Photo/View,
+);
+
+// The view that the end of a decode mode's name asks for: nothing is the whole photo at full size; 4 and 8 are it at 1/4
+// and 1/8; preview is the embedded preview, and thumbnail is that at 1/8.
+Mode/view : {n : i64}. array u8 n -> ?(None | Ok Photo/View);
+Mode/view = switch {
+  "" = ?/Ok (Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full));
+  "4" = ?/Ok (Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Quarter));
+  "8" = ?/Ok (Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth));
+  "-preview" = ?/Ok (Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full));
+  "-thumbnail" = ?/Ok (Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Eighth));
+  else ?/None;
+}
+
+// A decode mode is `ppm` or `bench`, followed by the view.
+Mode/decoding : {n : i64}. Mode/Output, array u8 n -> Mode;
+Mode/decoding output suffix = {
+  switch Mode/view suffix {
+    Ok view = Mode/Decode (Mode/Decoding (output, view));
+    None = Mode/Unknown;
+  }
+}
+
+Mode/parse : {n : i64}. array u8 n -> Mode;
+Mode/parse {n} mode = {
+  switch mode {
+    "" = Mode/Window;
+    "thumbnails" = Mode/Thumbnails;
+    else {
+      when {
+        (n >= 3) && (mode[0 for 3] == "ppm") = Mode/decoding Mode/Output/Ppm mode[3 ..];
+        (n >= 5) && (mode[0 for 5] == "bench") = Mode/decoding Mode/Output/Bench mode[5 ..];
+        else Mode/Unknown;
+      }
+    }
+  }
+}
+
 main : unit -> i64 ! IO;
 main _ = {
-  #exit-failure : i64;
-  #exit-failure = 1;
-
   #fail : Photo/Error -> i64;
   #fail reason = {
     Photo/Error/write reason;
+    1
+  }
+
+  #usage : i64;
+  #usage = {
+    err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | ppm4 | ppm8 | ppm-preview | ppm-thumbnail | bench | bench4 | bench8 | bench-preview | bench-thumbnail | thumbnails]\n";
     1
   }
 
@@ -14,32 +72,16 @@ main _ = {
   filename : {filename-len : i64}. array u8 filename-len = Args/positional args 0;
   mode : {mode-len : i64}. array u8 mode-len = Args/positional args 1;
 
-  if filename-len == 0 {
-    err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | bench]\n";
-    #exit-failure;
+  what : Mode = Mode/parse mode;
+  if (filename-len == 0) || (what == Mode/Unknown) {
+    #usage;
   }
 
-  Ok list = Photo/List/read filename else switch {
-    Failed reason = #fail reason;
-  }
+  Ok list = Photo/List/read filename else Failed reason = #fail reason;
 
   mut scratch : Photo/Scratch = Photo/Scratch (jpeg-bytes = varray/empty(), planes = array/repeat varray/empty());
   mut rgb : varray u8 73_400_320 = varray/empty();
   mut thumbnails : Photo/Thumbnails = Photo/Thumbnails (places = varray/empty(), slots = varray/empty(), stickers = varray/empty(), render = varray/empty());
-
-  // Only the window and the modes named for it use the photo's preview; the others test the decoders.
-  view : Photo/View = switch mode {
-    "ppm8" = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth);
-    "bench8" = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth);
-    "ppm4" = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Quarter);
-    "bench4" = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Quarter);
-    "ppm-preview" = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full);
-    "bench-preview" = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full);
-    "ppm-thumbnail" = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Eighth);
-    "bench-thumbnail" = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Eighth);
-    "" = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full);
-    else Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
-  };
 
   mut started : varray u64 256 = varray/empty();
   with Timer timer (mut started);
@@ -47,21 +89,17 @@ main _ = {
   with Console console (mut held);
   defer Console/flush();
 
-  switch mode {
-    "" = {
-      Ok = browse list view (mut scratch) (mut thumbnails) else switch {
-        Failed reason = #fail reason;
-      }
+  switch what {
+    Window = {
+      Ok = browse list (Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full)) (mut scratch) (mut thumbnails) else Failed reason = #fail reason;
     }
-    "thumbnails" = {
+    Thumbnails = {
       count : i64 = Photo/List/count list;
       Photo/Thumbnails/reset (mut thumbnails) count;
       loop 0i64 \index = {
         if index < count {
           Photo/Thumbnails/load list index (mut thumbnails) (mut scratch);
-          Ok name = Photo/List/path list index else switch {
-            Failed reason = #fail reason;
-          }
+          Ok name = Photo/List/path list index else Failed reason = #fail reason;
           Console/put name.data[0 ..];
           switch thumbnails.places[index] {
             Untried = Console/put " untried";
@@ -73,45 +111,18 @@ main _ = {
         }
       }
     }
-    else {
-      Ok photo-name = Photo/List/path list 0 else switch {
-        Failed reason = #fail reason;
-      }
-      Ok first = load-photo photo-name view (mut scratch) (mut rgb) else switch {
-        Failed reason = #fail reason;
-      }
-      switch mode {
-        "ppm" = write-ppm first.width first.height rgb[0 ..];
-        "ppm8" = write-ppm first.width first.height rgb[0 ..];
-        "ppm4" = write-ppm first.width first.height rgb[0 ..];
-        "ppm-preview" = write-ppm first.width first.height rgb[0 ..];
-        "ppm-thumbnail" = write-ppm first.width first.height rgb[0 ..];
-        "bench" = {
+    Decode decoding = {
+      Ok photo-name = Photo/List/path list 0 else Failed reason = #fail reason;
+      Ok first = load-photo photo-name decoding.view (mut scratch) (mut rgb) else Failed reason = #fail reason;
+      switch decoding.output {
+        Ppm = write-ppm first.width first.height rgb[0 ..];
+        Bench = {
           show "decode: {first.decode-ns / 1_000_000} ms" console/put;
           console/endln();
-        }
-        "bench8" = {
-          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
-          console/endln();
-        }
-        "bench4" = {
-          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
-          console/endln();
-        }
-        "bench-preview" = {
-          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
-          console/endln();
-        }
-        "bench-thumbnail" = {
-          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
-          console/endln();
-        }
-        else {
-          err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | bench]\n";
-          #exit-failure;
         }
       }
     }
+    Unknown = #usage;
   }
 
   0
@@ -272,6 +283,89 @@ Jpeg/Mpf/preview {n} bytes = {
   ?/None
 }
 
+// Reads the Huffman tables of a segment, from `start` to `end`, each into the DC or AC table that it names.
+Jpeg/Header/read-huffman-tables : {n : i64}. array u8 n, i64, i64, mut array Jpeg/Dc-table 2, mut array Jpeg/Ac-table 2 -> ?(Bad | Unsupported | Ok);
+Jpeg/Header/read-huffman-tables {n} bytes start end dc-tables ac-tables = {
+  #bad : ?(Bad | Unsupported | Ok);
+  #bad = ?/Bad;
+
+  #unsupported : ?(Bad | Unsupported | Ok);
+  #unsupported = ?/Unsupported;
+
+  loop start \table-pos = {
+    if table-pos < end {
+      if end < (table-pos + 17) {
+        #bad;
+      }
+      table-header : u8 = bytes[table-pos];
+      table-class : u8 = table-header >> 4;
+      if table-class >= 2 {
+        #bad;
+      }
+      table-id : u8 = table-header & 0b00001111;
+      if table-id >= 2 {
+        if table-id >= 4 {
+          #bad;
+        } else {
+          #unsupported;
+        }
+      }
+      mut symbol-count : i64 = 0;
+      for (0 ..< 16) \c = {
+        set symbol-count = symbol-count + cast i64 bytes[table-pos + 1 + c];
+      }
+      if symbol-count > 256 {
+        #bad;
+      }
+      next-table-pos : i64 = table-pos + 17 + symbol-count;
+      if end < next-table-pos {
+        #bad;
+      }
+      slot : i64 = cast i64 table-id;
+      if table-class == 0 {
+        Jpeg/Huffman/read (mut dc-tables[slot].huffman) bytes table-pos symbol-count;
+        Jpeg/Huffman/build-dc-fast (mut dc-tables[slot]);
+      } else {
+        Jpeg/Huffman/read (mut ac-tables[slot].huffman) bytes table-pos symbol-count;
+        Jpeg/Huffman/build-fast (mut ac-tables[slot]);
+        Jpeg/Huffman/build-skip (mut ac-tables[slot]);
+      }
+      loop next-table-pos;
+    }
+  }
+  ?/Ok
+}
+
+// Reads the quantization tables of a segment, from `start` to `end`.
+Jpeg/Header/read-quant-tables : {n : i64}. array u8 n, i64, i64, mut array (array u8 64) 4 -> ?(Bad | Unsupported | Ok);
+Jpeg/Header/read-quant-tables {n} bytes start end quant-tables = {
+  #bad : ?(Bad | Unsupported | Ok);
+  #bad = ?/Bad;
+
+  #unsupported : ?(Bad | Unsupported | Ok);
+  #unsupported = ?/Unsupported;
+
+  loop start \table-pos = {
+    if table-pos < end {
+      if end < (table-pos + 65) {
+        #bad;
+      }
+      table-header : u8 = bytes[table-pos];
+      table-precision : u8 = table-header >> 4;
+      if table-precision != 0 {
+        #unsupported;
+      }
+      table-id : u8 = table-header & 0b00001111;
+      if table-id >= 4 {
+        #bad;
+      }
+      set quant-tables[cast i64 table-id] = bytes[(table-pos + 1) for 64];
+      loop (table-pos + 65);
+    }
+  }
+  ?/Ok
+}
+
 Jpeg/Header/parse : {n : i64}. array u8 n -> ?(Bad | Unsupported | Ok Jpeg/Header);
 Jpeg/Header/parse {n} bytes = {
   #bad : ?(Bad | Unsupported | Ok Jpeg/Header);
@@ -369,46 +463,9 @@ Jpeg/Header/parse {n} bytes = {
 
       // Define Huffman table(s)
       0xC4 = {
-        loop (segment-pos + 4) \table-pos = {
-          if table-pos < next-segment-pos {
-            if next-segment-pos < (table-pos + 17) {
-              #bad;
-            }
-            table-header : u8 = bytes[table-pos];
-            table-class : u8 = table-header >> 4;
-            if table-class >= 2 {
-              #bad;
-            }
-            table-id : u8 = table-header & 0b00001111;
-            if table-id >= 2 {
-              if table-id >= 4 {
-                #bad;
-              } else {
-                #unsupported;
-              }
-            }
-            mut symbol-count : i64 = 0;
-            for (0 ..< 16) \c = {
-              set symbol-count = symbol-count + cast i64 bytes[table-pos + 1 + c];
-            }
-            if symbol-count > 256 {
-              #bad;
-            }
-            next-table-pos : i64 = table-pos + 17 + symbol-count;
-            if next-segment-pos < next-table-pos {
-              #bad;
-            }
-            slot : i64 = cast i64 table-id;
-            if table-class == 0 {
-              Jpeg/Huffman/read (mut dc-tables[slot].huffman) bytes table-pos symbol-count;
-              Jpeg/Huffman/build-dc-fast (mut dc-tables[slot]);
-            } else {
-              Jpeg/Huffman/read (mut ac-tables[slot].huffman) bytes table-pos symbol-count;
-              Jpeg/Huffman/build-fast (mut ac-tables[slot]);
-              Jpeg/Huffman/build-skip (mut ac-tables[slot]);
-            }
-            loop next-table-pos;
-          }
+        Ok = Jpeg/Header/read-huffman-tables bytes (segment-pos + 4) next-segment-pos (mut dc-tables) (mut ac-tables) else switch {
+          Bad = #bad;
+          Unsupported = #unsupported;
         }
 
         loop next-segment-pos;
@@ -416,23 +473,9 @@ Jpeg/Header/parse {n} bytes = {
 
       // Define quantization table(s)
       0xDB = {
-        loop (segment-pos + 4) \table-pos = {
-          if table-pos < next-segment-pos {
-            if next-segment-pos < (table-pos + 65) {
-              #bad;
-            }
-            table-header : u8 = bytes[table-pos];
-            table-precision : u8 = table-header >> 4;
-            if table-precision != 0 {
-              #unsupported;
-            }
-            table-id : u8 = table-header & 0b00001111;
-            if table-id >= 4 {
-              #bad;
-            }
-            set quant-tables[cast i64 table-id] = bytes[(table-pos + 1) for 64];
-            loop (table-pos + 65);
-          }
+        Ok = Jpeg/Header/read-quant-tables bytes (segment-pos + 4) next-segment-pos (mut quant-tables) else switch {
+          Bad = #bad;
+          Unsupported = #unsupported;
         }
 
         loop next-segment-pos;
@@ -793,13 +836,7 @@ Jpeg/decode-start {m} jpeg planes = {
     for (0i64 ..< 3) \c = {
       Plane/ensure (mut planes[c]) needed;
     }
-    ?/Ok (Jpeg/Decoding (
-      reader = Jpeg/Bits (pos = jpeg.scan-start, buffer = 0, bits-left = 0),
-      dc-predictions = array/repeat 0,
-      unit-row = 0,
-      unit-height = 8 * Jpeg/max-vertical jpeg,
-      units-down = Jpeg/units-down jpeg,
-    ))
+    ?/Ok (Jpeg/Decoding (reader = Jpeg/Bits (pos = jpeg.scan-start, buffer = 0, bits-left = 0), dc-predictions = array/repeat 0, unit-row = 0, unit-height = 8 * Jpeg/max-vertical jpeg, units-down = Jpeg/units-down jpeg))
   }
 }
 
@@ -821,9 +858,7 @@ Jpeg/decode jpeg colors bytes planes rgb = {
   #done : ?(TooBig | Done) -> ?(TooBig | Done);
   #done x = x;
 
-  Ok started = Jpeg/decode-start jpeg (mut planes) else switch {
-    TooBig = #done ?/TooBig;
-  }
+  Ok started = Jpeg/decode-start jpeg (mut planes) else TooBig = #done ?/TooBig;
   mut decoding : Jpeg/Decoding = started;
   loop {
     switch Jpeg/decode-step jpeg colors bytes (mut decoding) (mut planes) (mut rgb) {
@@ -1312,6 +1347,45 @@ plat/open-window {n} w h title = extern plat_open_window w h title;
 plat/poll-event : mut array i32 4 -> i32 ! IO;
 plat/poll-event event = extern plat_poll_event event;
 
+// The kinds of event, in the first of the four numbers `plat/poll-event` fills in, and the keys, in the second; the
+// numbers are those of `platform.h`.
+plat/EVENT_KEY_DOWN : known i32;
+plat/EVENT_KEY_DOWN = 1;
+
+plat/EVENT_KEY_UP : known i32;
+plat/EVENT_KEY_UP = 2;
+
+plat/EVENT_RESIZE : known i32;
+plat/EVENT_RESIZE = 5;
+
+plat/EVENT_QUIT : known i32;
+plat/EVENT_QUIT = 6;
+
+plat/EVENT_FOCUS_LOST : known i32;
+plat/EVENT_FOCUS_LOST = 7;
+
+plat/KEY_LEFT : known i32;
+plat/KEY_LEFT = 1;
+
+plat/KEY_RIGHT : known i32;
+plat/KEY_RIGHT = 2;
+
+plat/KEY_ESCAPE : known i32;
+plat/KEY_ESCAPE = 3;
+
+plat/KEY_SPACE : known i32;
+plat/KEY_SPACE = 4;
+
+plat/KEY_UP : known i32;
+plat/KEY_UP = 5;
+
+plat/KEY_DOWN : known i32;
+plat/KEY_DOWN = 6;
+
+// Whether any arrow key is down, given which keys are, by key code.
+Keys/arrow-down : array i64 8 -> bool;
+Keys/arrow-down held = ((held[cast i64 plat/KEY_LEFT] + held[cast i64 plat/KEY_RIGHT]) + (held[cast i64 plat/KEY_UP] + held[cast i64 plat/KEY_DOWN])) > 0;
+
 // A sticker is a picture the platform keeps; the last argument of `plat/upload` is 0 to copy the pixels and 1 to read
 // them where they are, until the sticker is discarded. The number 0 is no sticker. The array of `plat/draw` is a list of
 // entries of six numbers each: the sticker, x, y, width and height in points from the top-left, and the filter (0 is
@@ -1497,19 +1571,17 @@ Photo/Error : type {
 }
 
 Photo/Error/write : Photo/Error -> unit ! IO;
-Photo/Error/write reason = {
-  switch reason {
-    Bad = err-piece "bad\n";
-    CantOpen = err-piece "can't open\n";
-    CantRead = err-piece "can't read\n";
-    FileTooBig = err-piece "file too big\n";
-    NoPhotos = err-piece "no jpegs in directory\n";
-    NoPreview = err-piece "no preview\n";
-    PathTooLong = err-piece "path too long\n";
-    TooBig = err-piece "too big\n";
-    TooWide = err-piece "too wide\n";
-    Unsupported = err-piece "unsupported\n";
-  }
+Photo/Error/write = switch {
+  Bad = err-piece "bad\n";
+  CantOpen = err-piece "can't open\n";
+  CantRead = err-piece "can't read\n";
+  FileTooBig = err-piece "file too big\n";
+  NoPhotos = err-piece "no jpegs in directory\n";
+  NoPreview = err-piece "no preview\n";
+  PathTooLong = err-piece "path too long\n";
+  TooBig = err-piece "too big\n";
+  TooWide = err-piece "too wide\n";
+  Unsupported = err-piece "unsupported\n";
 }
 
 // Scratch buffers for decoding JPEGs.
@@ -1542,12 +1614,10 @@ Photo/Quality : type {
 
 // How much smaller than the JPEG to render it, in each direction.
 Photo/Quality/shrink : Photo/Quality -> i64;
-Photo/Quality/shrink quality = {
-  switch quality {
-    Eighth = 8;
-    Quarter = 4;
-    Full = 1;
-  }
+Photo/Quality/shrink = switch {
+  Eighth = 8;
+  Quarter = 4;
+  Full = 1;
 }
 
 // A photo as it is rendered.
@@ -1562,11 +1632,13 @@ Photo/View/next : Photo/View -> Photo/View;
 Photo/View/next view = {
   switch view.source {
     Preview = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
-    Whole = switch view.quality {
-      Full = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full);
-      Eighth = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
-      Quarter = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
-    };
+    Whole = {
+      switch view.quality {
+        Full = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full);
+        Eighth = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
+        Quarter = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
+      }
+    }
   }
 }
 
@@ -1576,9 +1648,7 @@ Jpeg/render jpeg bytes shrink planes rgb = {
   #done : ?(Failed Photo/Error | Ok Photo/Picture) -> ?(Failed Photo/Error | Ok Photo/Picture);
   #done x = x;
 
-  Ok colors = Jpeg/colors jpeg (8 / shrink) else switch {
-    TooWide = #done (?/Failed Photo/Error/TooWide);
-  }
+  Ok colors = Jpeg/colors jpeg (8 / shrink) else TooWide = #done (?/Failed Photo/Error/TooWide);
   height : i64 = (cast i64 jpeg.height + (shrink - 1)) / shrink;
   Rgb/ensure (mut rgb) (colors.width * height * 3);
   Timer/start();
@@ -1587,9 +1657,7 @@ Jpeg/render jpeg bytes shrink planes rgb = {
     shrink == 4 = Jpeg/decode-quarter jpeg colors bytes (mut planes) (mut rgb);
     else Jpeg/decode jpeg colors bytes (mut planes) (mut rgb);
   };
-  Done = decoded else switch {
-    TooBig = #done (?/Failed Photo/Error/TooBig);
-  }
+  Done = decoded else TooBig = #done (?/Failed Photo/Error/TooBig);
   ?/Ok (Photo/Picture (width = colors.width, height, decode-ns = Timer/stop()))
 }
 
@@ -1619,9 +1687,7 @@ photo/read-jpeg filename view scratch = {
   #done : ?(Failed Photo/Error | Ok Jpeg/Header) -> ?(Failed Photo/Error | Ok Jpeg/Header);
   #done x = x;
 
-  Ok file = file/open filename else switch {
-    Err = #done (?/Failed Photo/Error/CantOpen);
-  }
+  Ok file = file/open filename else #done (?/Failed Photo/Error/CantOpen);
   defer file/close file;
 
   should-read-preview : bool = view.source == Photo/Source/Preview;
@@ -1652,9 +1718,7 @@ load-photo filename view scratch rgb = {
   #done : ?(Failed Photo/Error | Ok Photo/Picture) -> ?(Failed Photo/Error | Ok Photo/Picture);
   #done x = x;
 
-  Ok jpeg = photo/read-jpeg filename view (mut scratch) else switch {
-    Failed reason = #done (?/Failed reason);
-  }
+  Ok jpeg = photo/read-jpeg filename view (mut scratch) else Failed reason = #done (?/Failed reason);
   Jpeg/render jpeg scratch.jpeg-bytes[0 ..] (Photo/Quality/shrink view.quality) (mut scratch.planes) (mut rgb)
 }
 
@@ -1681,23 +1745,15 @@ Photo/Job/start filename view scratch rgb jobs = {
   #done x = x;
 
   varray/clear (mut jobs);
-  Ok jpeg = photo/read-jpeg filename view (mut scratch) else switch {
-    Failed reason = #done (?/Failed reason);
-  }
+  Ok jpeg = photo/read-jpeg filename view (mut scratch) else Failed reason = #done (?/Failed reason);
   if view.quality == Photo/Quality/Full {
-    Ok colors = Jpeg/colors jpeg 8 else switch {
-      TooWide = #done (?/Failed Photo/Error/TooWide);
-    }
+    Ok colors = Jpeg/colors jpeg 8 else TooWide = #done (?/Failed Photo/Error/TooWide);
     Rgb/ensure (mut rgb) ((colors.width * cast i64 jpeg.height) * 3);
-    Ok decoding = Jpeg/decode-start jpeg (mut scratch.planes) else switch {
-      TooBig = #done (?/Failed Photo/Error/TooBig);
-    }
+    Ok decoding = Jpeg/decode-start jpeg (mut scratch.planes) else TooBig = #done (?/Failed Photo/Error/TooBig);
     varray/push! (mut jobs) (Photo/Job (jpeg, colors, decoding, started = libc/clock_gettime_nsec_np libc/CLOCK_UPTIME_RAW));
     ?/Ok Photo/Progress/Running
   } else {
-    Ok picture = Jpeg/render jpeg scratch.jpeg-bytes[0 ..] (Photo/Quality/shrink view.quality) (mut scratch.planes) (mut rgb) else switch {
-      Failed reason = #done (?/Failed reason);
-    }
+    Ok picture = Jpeg/render jpeg scratch.jpeg-bytes[0 ..] (Photo/Quality/shrink view.quality) (mut scratch.planes) (mut rgb) else Failed reason = #done (?/Failed reason);
     ?/Ok (Photo/Progress/Finished picture)
   }
 }
@@ -1708,14 +1764,10 @@ Photo/Job/step scratch rgb jobs = {
   switch Jpeg/decode-step jobs[0].jpeg jobs[0].colors scratch.jpeg-bytes[0 ..] (mut jobs[0].decoding) (mut scratch.planes) (mut rgb) {
     More = Photo/Progress/Running;
     Done = {
-      picture : Photo/Picture = Photo/Picture (
-        width = jobs[0].colors.width,
-        height = cast i64 jobs[0].jpeg.height,
-        decode-ns = libc/clock_gettime_nsec_np libc/CLOCK_UPTIME_RAW - jobs[0].started,
-      );
+      picture : Photo/Picture = Photo/Picture (width = jobs[0].colors.width, height = cast i64 jobs[0].jpeg.height, decode-ns = libc/clock_gettime_nsec_np libc/CLOCK_UPTIME_RAW - jobs[0].started);
       varray/clear (mut jobs);
       Photo/Progress/Finished picture
-    };
+    }
   }
 }
 
@@ -1786,13 +1838,7 @@ Photo/Window/add entries at sticker x y w h filter = {
 // The size a `width` by `height` picture has when made as large as fits in `box-width` by `box-height`, with its shape
 // kept.
 Photo/Window/fit : i64, i64, i64, i64 -> Photo/Size;
-Photo/Window/fit width height box-width box-height = {
-  if (width * box-height) > (height * box-width) {
-    Photo/Size (width = box-width, height = (height * box-width) / width)
-  } else {
-    Photo/Size (width = (width * box-height) / height, height = box-height)
-  }
-}
+Photo/Window/fit width height box-width box-height = if (width * box-height) > (height * box-width) { Photo/Size (width = box-width, height = (height * box-width) / width) } else { Photo/Size (width = (width * box-height) / height, height = box-height) }
 
 // Adds the picture, as large as fits above the grid, in the middle of that.
 Photo/Window/add-picture : mut array i32 1536, i64, Photo/OnScreen, Photo/Layout -> i64;
@@ -1837,13 +1883,9 @@ Photo/Window/add-grid entries at thumbnails colors layout = {
     if index < visible.end {
       cell : Photo/Cell = Photo/Window/cell thumbnails colors index;
       // The cell, in its place in the grid, and the thumbnail in the middle of that.
-      x : i64 = ((margin + ((index % columns) * Photo/Grid/pitch-x())) + ((Photo/Grid/pitch-x() - cell.width) / 2));
+      x : i64 = (margin + ((index % columns) * Photo/Grid/pitch-x())) + ((Photo/Grid/pitch-x() - cell.width) / 2);
       y : i64 = (top + (((index / columns) - visible.first-row) * Photo/Grid/pitch-y())) + ((Photo/Grid/pitch-y() - cell.height) / 2);
-      after-outline : i64 = if index == layout.selected {
-        Photo/Window/add (mut entries) next colors.outline (x - 2) (y - 2) (cell.width + 4) (cell.height + 4) 1
-      } else {
-        next
-      };
+      after-outline : i64 = if index == layout.selected { Photo/Window/add (mut entries) next colors.outline (x - 2) (y - 2) (cell.width + 4) (cell.height + 4) 1 } else { next };
       loop (index + 1) (Photo/Window/add (mut entries) after-outline cell.sticker x y cell.width cell.height 1);
     } else {
       next
@@ -1867,7 +1909,7 @@ Photo/OnScreen/show : {n : i64}. mut Photo/OnScreen, array u8 n, i64, i64, Photo
 Photo/OnScreen/show on-screen pixels width height thumbnails layout = {
   previous : i32 = on-screen.sticker;
   colors : Photo/Colors = on-screen.colors;
-  set on-screen = Photo/OnScreen (sticker = plat/upload pixels (cast! i32 width) (cast! i32 height) 1, width = width, height = height, colors = colors);
+  set on-screen = Photo/OnScreen (sticker = plat/upload pixels (cast! i32 width) (cast! i32 height) 1, width, height, colors);
   Photo/Window/draw on-screen thumbnails layout;
   if previous != 0 {
     plat/discard previous;
@@ -1897,7 +1939,7 @@ show-photo name view scratch rgb jobs on-screen thumbnails layout = {
     #done (?/Failed reason);
   }
   switch progress {
-    Running = {};
+    Running = {}
     Finished picture = present-photo name.data[0 ..] view picture rgb[0 ..] (mut on-screen) thumbnails layout;
   }
   ?/Ok view
@@ -1977,11 +2019,7 @@ Photo/Thumbnails/next : Photo/Thumbnails, Photo/Layout -> i64;
 Photo/Thumbnails/next thumbnails layout = {
   visible : Photo/Grid/Visible = Photo/Grid/visible layout;
   inside : i64 = Photo/Thumbnails/nearest-untried thumbnails layout.selected visible.first visible.end;
-  if inside >= 0 {
-    inside
-  } else {
-    Photo/Thumbnails/nearest-untried thumbnails layout.selected 0 layout.count
-  }
+  if inside >= 0 { inside } else { Photo/Thumbnails/nearest-untried thumbnails layout.selected 0 layout.count }
 }
 
 // Loads the thumbnail of photo `index` of `list`, unless that was tried.
@@ -1999,13 +2037,9 @@ Photo/Thumbnails/render list index thumbnails scratch = {
   #done : Photo/Place -> Photo/Place;
   #done x = x;
 
-  Ok name = Photo/List/path list index else switch {
-    Failed _ = #done Photo/Place/Absent;
-  }
+  Ok name = Photo/List/path list index else Failed _ = #done Photo/Place/Absent;
   view : Photo/View = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Eighth);
-  Ok loaded = load-photo name view (mut scratch) (mut thumbnails.render) else switch {
-    Failed _ = #done Photo/Place/Absent;
-  }
+  Ok loaded = load-photo name view (mut scratch) (mut thumbnails.render) else Failed _ = #done Photo/Place/Absent;
   bytes : i64 = (loaded.width * loaded.height) * 3;
   slot : i64 = varray/len thumbnails.slots;
   if (bytes > 196_608) || (slot >= 4096) {
@@ -2063,11 +2097,13 @@ Photo/Grid/height _ = 216;
 // The photo a row down from `index`, in a grid `columns` wide of `count` photos: the same column, or the last photo if
 // the row below is short, and `index` itself in the last row.
 Photo/Grid/down : i64, i64, i64 -> i64;
-Photo/Grid/down index columns count = when {
-  (index / columns) == ((count - 1) / columns) = index;
-  (index + columns) < count = index + columns;
-  else count - 1;
-};
+Photo/Grid/down index columns count = {
+  when {
+    (index / columns) == ((count - 1) / columns) = index;
+    (index + columns) < count = index + columns;
+    else count - 1;
+  }
+}
 
 // The rows of the grid in view: the row the first is in, and the photos from `first` up to but not `end`.
 Photo/Grid/Visible : type = data (
@@ -2090,12 +2126,12 @@ Photo/Grid/visible layout = {
     else wanted-row;
   };
   end : i64 = (first-row + 3) * columns;
-  Photo/Grid/Visible (first-row = first-row, first = first-row * columns, end = if end < layout.count { end } else { layout.count })
+  Photo/Grid/Visible (first-row, first = first-row * columns, end = if end < layout.count { end } else { layout.count })
 }
 
 // How many cells fit in a row of a window `width` points wide; at least one.
 Photo/Grid/columns : i64 -> i64;
-Photo/Grid/columns width = if (width / Photo/Grid/pitch-x()) > 1 { width / Photo/Grid/pitch-x() } else { 1 };
+Photo/Grid/columns width = if (width / Photo/Grid/pitch-x()) > 1 { width / Photo/Grid/pitch-x() } else { 1 }
 
 // The photos to look through: the JPEGs in a directory, in order, or the one file named.
 Photo/List : type = data (
@@ -2171,6 +2207,110 @@ Photo/List/path list index = {
   }
 }
 
+// What browsing is at: the photo selected and the view of it wanted, the size of the window, which of the two screens is
+// the one to render into, and whether the photo selected is still to be started.
+Browse/State : type = data (
+  index : i64,
+  current : Photo/View,
+  width : i64,
+  height : i64,
+  back : i64,
+  wanted : bool,
+);
+
+// Whether a key going down is one that browsing acts on: the arrows, and space unless it is repeating from being held.
+Keys/moves : i32, bool -> bool;
+Keys/moves key repeating = {
+  when {
+    key == plat/KEY_LEFT = true;
+    key == plat/KEY_RIGHT = true;
+    key == plat/KEY_UP = true;
+    key == plat/KEY_DOWN = true;
+    key == plat/KEY_SPACE = repeating == false;
+    else false;
+  }
+}
+
+// The photo that a key moves to from `index`, in a grid of `columns` and `count` photos. Left and right go round; up and
+// down go a row and stop at the first and last row.
+Keys/target : i32, i64, i64, i64 -> i64;
+Keys/target key index columns count = {
+  when {
+    key == plat/KEY_LEFT = ((index + count) - 1) % count;
+    key == plat/KEY_RIGHT = (index + 1) % count;
+    key == plat/KEY_UP = if index < columns { index } else { index - columns }
+    key == plat/KEY_DOWN = Photo/Grid/down index columns count;
+    else index;
+  }
+}
+
+// The log says each thing once, so what it has said is kept in `logged`: [0] the thumbnail count last reported, [1] 1 once
+// all were tried, [2] and [3] the window size last reported.
+
+// The window size, once it has stopped changing.
+Log/window-size : i64, i64, mut array i64 4 -> unit ! IO + Console;
+Log/window-size width height logged = {
+  if (width != logged[2]) || (height != logged[3]) {
+    show "window {width}x{height}" console/put;
+    console/endln();
+    set logged[2] = width;
+    set logged[3] = height;
+  }
+}
+
+// Every 250 thumbnails loaded.
+Log/thumbnails-loaded : Photo/Thumbnails, i64, mut array i64 4 -> unit ! IO + Console;
+Log/thumbnails-loaded thumbnails count logged = {
+  loaded : i64 = varray/len thumbnails.slots;
+  if ((loaded % 250) == 0) && (loaded != logged[0]) {
+    show "thumbnails: {loaded} of {count} loaded" console/put;
+    console/endln();
+    set logged[0] = loaded;
+  }
+}
+
+// When every thumbnail has been tried.
+Log/thumbnails-tried : Photo/Thumbnails, i64, mut array i64 4 -> unit ! IO + Console;
+Log/thumbnails-tried thumbnails count logged = {
+  if logged[1] == 0 {
+    show "thumbnails: all {count} tried, {varray/len thumbnails.slots} loaded, {count - varray/len thumbnails.slots} without a preview" console/put;
+    console/endln();
+    set logged[1] = 1;
+  }
+}
+
+// An arrow key or space going down: the photo or view it asks for is now the one wanted, and whatever was being rendered
+// is dropped. An arrow key is also held from now until it comes up, which is what keeps a photo from being started.
+Browse/key-down : Photo/List, i32, mut Browse/State, mut Photo/Scratch, mut Photo/Thumbnails, mut Photo/OnScreen, mut varray Photo/Job 1, mut array i64 8 -> unit ! IO + Timer + Console;
+Browse/key-down list key state scratch thumbnails on-screen jobs keys-held = {
+  index : i64 = state.index;
+  current : Photo/View = state.current;
+  width : i64 = state.width;
+  height : i64 = state.height;
+  count : i64 = Photo/List/count list;
+  if key != plat/KEY_SPACE {
+    set keys-held[cast i64 key] = 1;
+  }
+  next : i64 = Keys/target key index (Photo/Grid/columns width) count;
+  next-view : Photo/View = if key == plat/KEY_SPACE { Photo/View/next current } else { current };
+  // The photo itself takes a while to decode, so another photo's thumbnail is shown until it is. Not for the same
+  // photo, where the picture on the screen is better.
+  if (next != index) && (next-view.source == Photo/Source/Whole) {
+    Photo/Thumbnails/load list next (mut thumbnails) (mut scratch);
+    Photo/Thumbnails/show thumbnails next (mut on-screen) (Photo/Layout (selected = next, count, width, height));
+  } else {
+    Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = next, count, width, height));
+  }
+  if varray/len jobs > 0 {
+    show "cancelled photo {index + 1} of {count}" console/put;
+    console/endln();
+  }
+  varray/clear (mut jobs);
+  set state.index = next;
+  set state.current = next-view;
+  set state.wanted = true;
+}
+
 // Opens the window on the first of `list` and looks through it: the arrow keys go to the next and the previous photo,
 // space to the next view of the photo shown, and escape ends it.
 //
@@ -2189,102 +2329,104 @@ browse list view scratch thumbnails = {
   mut jobs : varray Photo/Job 1 = varray/empty();
   mut on-screen : Photo/OnScreen = Photo/OnScreen (sticker = 0, width = 0, height = 0, colors = Photo/Colors/make());
   plat/open-window 800 600 "phpto\u{0}";
-  Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = 0, count = count, width = 800, height = 600));
+  Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = 0, count, width = 800, height = 600));
+  Console/put "opened ";
+  Console/put list.named[0 ..];
+  show ": {count} photos" console/put;
+  console/endln();
 
+  // An event is four numbers: its kind and its key, and then two that depend on the kind: for a key going down, whether
+  // it is a repeat, and for a resize, the new size.
   mut event : array i32 4 = array/repeat 0;
+  // What the log has said, for the `Log/` functions.
+  mut logged : array i64 4 = array/repeat 0;
   // Which keys are down, by key code: 1 if the key went down and has not come up, which a window losing focus clears.
   mut keys-held : array i64 8 = array/repeat 0;
-  loop 0i64 view 800i64 600i64 0i64 true \index current width height back wanted = {
+  mut state : Browse/State = Browse/State (index = 0, current = view, width = 800, height = 600, back = 0, wanted = true);
+  loop {
+    // Looked at once per pass; what the pass changes is set in `state` before it goes round.
+    index : i64 = state.index;
+    current : Photo/View = state.current;
+    width : i64 = state.width;
+    height : i64 = state.height;
+    back : i64 = state.back;
+    wanted : bool = state.wanted;
     got : i32 = plat/poll-event (mut event);
     if got == 0 {
       // A photo is not started while an arrow key is down, since the key is about to move on to the next.
-      arrow-down : bool = ((keys-held[1] + keys-held[2]) + (keys-held[5] + keys-held[6])) > 0;
+      arrow-down : bool = Keys/arrow-down keys-held;
+      Log/window-size width height (mut logged);
       if wanted && (arrow-down == false) {
-        Ok name = Photo/List/path list index else switch {
-          Failed reason = #done (?/Failed reason);
-        }
-        Ok shown = show-photo name current (mut scratch) (mut screens[back]) (mut jobs) (mut on-screen) thumbnails (Photo/Layout (selected = index, count = count, width = width, height = height)) else switch {
-          Failed reason = #done (?/Failed reason);
-        }
+        Ok name = Photo/List/path list index else Failed reason = #done (?/Failed reason);
+        Console/put "loading ";
+        Console/put name.data[0 ..];
+        log-view current;
+        console/endln();
+        Ok shown = show-photo name current (mut scratch) (mut screens[back]) (mut jobs) (mut on-screen) thumbnails (Photo/Layout (selected = index, count, width, height)) else Failed reason = #done (?/Failed reason);
         // A photo shown at once is in the window now, so the other screen is the one to render into.
-        loop index shown width height (if varray/len jobs == 0 { 1 - back } else { back }) false;
+        set state.current = shown;
+        set state.back = if varray/len jobs == 0 { 1 - back } else { back };
+        set state.wanted = false;
+        loop;
       }
       if varray/len jobs > 0 {
         switch Photo/Job/step (mut scratch) (mut screens[back]) (mut jobs) {
-          Running = loop index current width height back wanted;
+          Running = loop;
           Finished picture = {
-            Ok name = Photo/List/path list index else switch {
-              Failed reason = #done (?/Failed reason);
-            }
-            present-photo name.data[0 ..] current picture screens[back][0 ..] (mut on-screen) thumbnails (Photo/Layout (selected = index, count = count, width = width, height = height));
-            loop index current width height (1 - back) wanted;
+            Ok name = Photo/List/path list index else Failed reason = #done (?/Failed reason);
+            present-photo name.data[0 ..] current picture screens[back][0 ..] (mut on-screen) thumbnails (Photo/Layout (selected = index, count, width, height));
+            set state.back = 1 - back;
+            loop;
           }
         }
       }
       // Nothing to do: load a thumbnail that is not loaded yet, those in view first.
-      nearest : i64 = Photo/Thumbnails/next thumbnails (Photo/Layout (selected = index, count = count, width = width, height = height));
+      nearest : i64 = Photo/Thumbnails/next thumbnails (Photo/Layout (selected = index, count, width, height));
       if nearest >= 0 {
         Photo/Thumbnails/load list nearest (mut thumbnails) (mut scratch);
-        Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = index, count = count, width = width, height = height));
-        loop index current width height back wanted;
+        Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = index, count, width, height));
+        Log/thumbnails-loaded thumbnails count (mut logged);
+        loop;
       }
+      Log/thumbnails-tried thumbnails count (mut logged);
       _ = libc/usleep 10_000;
-      loop index current width height back wanted;
+      loop;
     }
     kind : i32 = event[0];
     key : i32 = event[1];
-    if kind == 5 {
+    if kind == plat/EVENT_RESIZE {
       new-width : i64 = cast i64 event[2];
       new-height : i64 = cast i64 event[3];
       // The picture is fitted to the window here, and the grid is laid out again.
-      Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = index, count = count, width = new-width, height = new-height));
-      loop index current new-width new-height back wanted;
+      Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = index, count, width = new-width, height = new-height));
+      set state.width = new-width;
+      set state.height = new-height;
+      loop;
     }
-    if kind == 2 {
+    if kind == plat/EVENT_KEY_UP {
       set keys-held[cast i64 key] = 0;
-      loop index current width height back wanted;
+      loop;
     }
-    if kind == 8 {
+    if kind == plat/EVENT_FOCUS_LOST {
+      Console/put "window lost focus";
+      console/endln();
       for (0i64 ..< 8) \k = {
         set keys-held[k] = 0;
       }
-      loop index current width height back wanted;
+      loop;
     }
     // Holding a key repeats it, which is wanted for moving along but not for space.
-    repeating : bool = (kind == 1) && (event[2] == 1);
-    if (kind == 1) && (((((key == 1)
-      || (key == 2))
-      || (key == 5))
-      || (key == 6))
-      || ((key == 4) && (repeating == false))) {
-      if key != 4 {
-        set keys-held[cast i64 key] = 1;
-      }
-      // Left and right go round; up and down go a row of the grid and stop at the first and last row.
-      columns : i64 = Photo/Grid/columns width;
-      next : i64 = when {
-        key == 1 = ((index + count) - 1) % count;
-        key == 2 = (index + 1) % count;
-        key == 5 = if index < columns { index } else { index - columns };
-        key == 6 = Photo/Grid/down index columns count;
-        else index;
-      };
-      next-view : Photo/View = if key == 4 { Photo/View/next current } else { current };
-      // The photo itself takes a while to decode, so another photo's thumbnail is shown until it is. Not for the same
-      // photo, where the picture on the screen is better.
-      if (next != index) && (next-view.source == Photo/Source/Whole) {
-        Photo/Thumbnails/load list next (mut thumbnails) (mut scratch);
-        Photo/Thumbnails/show thumbnails next (mut on-screen) (Photo/Layout (selected = next, count = count, width = width, height = height));
-      } else {
-        Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = next, count = count, width = width, height = height));
-      }
-      varray/clear (mut jobs);
-      loop next next-view width height back true;
+    repeating : bool = (kind == plat/EVENT_KEY_DOWN) && (event[2] == 1);
+    if (kind == plat/EVENT_KEY_DOWN) && Keys/moves key repeating {
+      Browse/key-down list key (mut state) (mut scratch) (mut thumbnails) (mut on-screen) (mut jobs) (mut keys-held);
+      loop;
     }
-    if (kind != 6) && ((kind != 1) || (key != 3)) {
-      loop index current width height back wanted;
+    if (kind != plat/EVENT_QUIT) && ((kind != plat/EVENT_KEY_DOWN) || (key != plat/KEY_ESCAPE)) {
+      loop;
     }
   }
+  Console/put "closed";
+  console/endln();
   ?/Ok
 }
 
@@ -2295,22 +2437,24 @@ write-ppm width height rgb = {
   Console/put rgb[0 ..< ((width * height) * 3)];
 }
 
+// Says which view it is, in the words of the log lines.
+log-view : Photo/View -> unit ! Console;
+log-view view = {
+  switch (: view.source, view.quality :) {
+    (: Whole, Eighth :) = Console/put " (1/8)";
+    (: Whole, Quarter :) = Console/put " (1/4)";
+    (: Whole, Full :) = Console/put " (full)";
+    (: Preview, Eighth :) = Console/put " (preview, 1/8)";
+    (: Preview, Quarter :) = Console/put " (preview, 1/4)";
+    (: Preview, Full :) = Console/put " (preview)";
+  }
+}
+
 log-photo : {n : i64}. array u8 n, Photo/View, u64, u64 -> unit ! Console;
 log-photo path view decode-ns present-ns = {
   Console/put "decoded ";
   Console/put path;
-  switch view.source {
-    Whole = switch view.quality {
-      Eighth = Console/put " (1/8)";
-      Quarter = Console/put " (1/4)";
-      Full = Console/put " (full)";
-    }
-    Preview = switch view.quality {
-      Eighth = Console/put " (preview, 1/8)";
-      Quarter = Console/put " (preview, 1/4)";
-      Full = Console/put " (preview)";
-    }
-  }
+  log-view view;
   show " in {decode-ns / 1_000_000} ms, shown in {present-ns / 1_000_000} ms" console/put;
   console/endln();
 }
@@ -2353,48 +2497,6 @@ Args/positional args i = {
     }
   };
   bytes[found.offset ..< (found.offset + found.count)]
-}
-
-Args/named : {k : i64}. Args, array u8 k -> {m : i64}. array u8 m ! IO;
-Args/named {k} args name = {
-  bytes : {n : i64}. array u8 n = process/args();
-  found : (offset : i64, count : i64) = loop 1 \at = {
-    if at >= varray/len args.data {
-      (offset = 0, count = 0)
-    } else {
-      span : (offset : i64, count : i64) = args.data[at];
-      arg : {a : i64}. array u8 a = bytes[span.offset ..< (span.offset + span.count)];
-      if Args/is-option arg
-        && (span.count > (k + 2))
-        && Args/has-at arg 2 name
-        && (arg[k + 2] == '=') {
-        (offset = span.offset + (k + 3), count = span.count - (k + 3))
-      } else {
-        loop (at + 1);
-      }
-    }
-  };
-  bytes[found.offset ..< (found.offset + found.count)]
-}
-
-Args/flag : {k : i64}. Args, array u8 k -> bool ! IO;
-Args/flag {k} args name = {
-  bytes : {n : i64}. array u8 n = process/args();
-  loop 1 \at = {
-    if at >= varray/len args.data {
-      false
-    } else {
-      span : (offset : i64, count : i64) = args.data[at];
-      arg : {a : i64}. array u8 a = bytes[span.offset ..< (span.offset + span.count)];
-      if Args/is-option arg
-        && (span.count == (k + 2))
-        && Args/has-at arg 2 name {
-        true
-      } else {
-        loop (at + 1);
-      }
-    }
-  }
 }
 
 Args/is-option : {a : i64}. array u8 a -> bool;
@@ -2610,6 +2712,3 @@ u16/from-be-bytes b = u16/swap-bytes (u16/from-le-bytes b);
 
 ////////////////////////////////////////////////////////////////////////////////
 // u32
-
-u32/from-be-bytes : array u8 4 -> u32;
-u32/from-be-bytes b = u32/swap-bytes (u32/from-le-bytes b);
