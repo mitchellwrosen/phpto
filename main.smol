@@ -2088,9 +2088,11 @@ browse list view scratch thumbnails strip = {
       Photo/Strip/show thumbnails index count new-width (mut strip);
       loop index current new-width back wanted;
     }
-    if (kind == 1) && ((key == 1)
-      || (key == 2)
-      || (key == 4)) {
+    // Holding a key repeats it, which is wanted for moving along but not for space.
+    repeating : bool = (kind == 1) && (event[2] == 1);
+    if (kind == 1) && (((key == 1)
+      || (key == 2))
+      || ((key == 4) && (repeating == false))) {
       next : i64 = when {
         key == 1 = ((index + count) - 1) % count;
         key == 2 = (index + 1) % count;

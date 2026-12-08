@@ -125,11 +125,10 @@ int plat_poll_event(PlatEvent *out) {
                 [NSApp sendEvent:ev];
                 continue;
             }
-            if ([ev type] == NSEventTypeKeyDown && [ev isARepeat])
-                continue;
             out->kind = [ev type] == NSEventTypeKeyDown ? PLAT_EVENT_KEY_DOWN : PLAT_EVENT_KEY_UP;
             out->key = translate_key([ev keyCode]);
-            out->x = out->y = 0;
+            out->x = [ev type] == NSEventTypeKeyDown && [ev isARepeat] ? 1 : 0;
+            out->y = 0;
             return 1;
         }
         case NSEventTypeMouseMoved:

@@ -23,7 +23,7 @@ enum {
 typedef struct {
     int kind; // PLAT_EVENT_*
     int key;  // key code, for key events
-    int x, y; // mouse position, or new size for RESIZE
+    int x, y; // mouse position, or new size for RESIZE; for KEY_DOWN, x is 1 if the key is repeating from being held
 } PlatEvent;
 
 void plat_open_window(int w, int h, const char *title);
