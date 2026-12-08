@@ -50,7 +50,7 @@ main _ = {
 
   switch mode {
     "" = {
-      Ok = browse list view (mut scratch) (mut rgb) (mut thumbnails) (mut strip) else switch {
+      Ok = browse list view (mut scratch) (mut thumbnails) (mut strip) else switch {
         Failed reason = #fail reason;
       }
     }
@@ -773,37 +773,65 @@ Jpeg/decode-unit-row jpeg bytes reader dc-predictions planes = {
   }
 }
 
-// Decodes a row of units at a time and converts it to `rgb`. `planes` must hold one row of units of the image's width,
-// rounded up to whole units, or it is `TooBig`.
+// Where a full decode is: the bit reader, the DC predictions, and the next row of units to decode, out of `units-down`
+// that are `unit-height` pixels high.
+Jpeg/Decoding : type = data (
+  reader : Jpeg/Bits,
+  dc-predictions : array i64 3,
+  unit-row : i64,
+  unit-height : i64,
+  units-down : i64,
+);
+
+// Starts a full decode. `planes` must hold one row of units of the image's width, rounded up to whole units, or it is
+// `TooBig`.
+Jpeg/decode-start : {m : i64}. Jpeg/Header, mut array (varray u8 m) 3 -> ?(TooBig | Ok Jpeg/Decoding);
+Jpeg/decode-start {m} jpeg planes = {
+  needed : i64 = (Jpeg/units-across jpeg * (8 * Jpeg/max-horizontal jpeg)) * (8 * Jpeg/max-vertical jpeg);
+  if needed > m {
+    ?/TooBig
+  } else {
+    for (0i64 ..< 3) \c = {
+      Plane/ensure (mut planes[c]) needed;
+    }
+    ?/Ok (Jpeg/Decoding (
+      reader = Jpeg/Bits (pos = jpeg.scan-start, buffer = 0, bits-left = 0),
+      dc-predictions = array/repeat 0,
+      unit-row = 0,
+      unit-height = 8 * Jpeg/max-vertical jpeg,
+      units-down = Jpeg/units-down jpeg,
+    ))
+  }
+}
+
+// Decodes the next row of units and converts it to `rgb`, and says whether there are more.
+Jpeg/decode-step : {n : i64, m : i64, r : i64}. Jpeg/Header, Jpeg/Colors, array u8 n, mut Jpeg/Decoding, mut array (varray u8 m) 3, mut varray u8 r -> ?(More | Done) ! IO;
+Jpeg/decode-step jpeg colors bytes decoding planes rgb = {
+  height : i64 = cast i64 jpeg.height;
+  Jpeg/decode-unit-row jpeg bytes (mut decoding.reader) (mut decoding.dc-predictions) (mut planes);
+  first : i64 = decoding.unit-row * decoding.unit-height;
+  end : i64 = if (first + decoding.unit-height) < height { first + decoding.unit-height } else { height };
+  Jpeg/to-rgb jpeg colors planes (mut rgb) first end;
+  set decoding.unit-row = decoding.unit-row + 1;
+  if decoding.unit-row < decoding.units-down { ?/More } else { ?/Done }
+}
+
+// Decodes a row of units at a time and converts it to `rgb`, as `Jpeg/decode-start` and `Jpeg/decode-step` say.
 Jpeg/decode : {n : i64, m : i64, r : i64}. Jpeg/Header, Jpeg/Colors, array u8 n, mut array (varray u8 m) 3, mut varray u8 r -> ?(TooBig | Done) ! IO;
-Jpeg/decode {m} jpeg colors bytes planes rgb = {
+Jpeg/decode jpeg colors bytes planes rgb = {
   #done : ?(TooBig | Done) -> ?(TooBig | Done);
   #done x = x;
 
-  mut reader : Jpeg/Bits = Jpeg/Bits (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
-  mut dc-predictions : array i64 3 = array/repeat 0;
-
-  height : i64 = cast i64 jpeg.height;
-  unit-width : i64 = 8 * Jpeg/max-horizontal jpeg;
-  unit-height : i64 = 8 * Jpeg/max-vertical jpeg;
-  units-across : i64 = Jpeg/units-across jpeg;
-  units-down : i64 = Jpeg/units-down jpeg;
-  needed : i64 = (units-across * unit-width) * unit-height;
-  if needed > m {
-    #done ?/TooBig;
+  Ok started = Jpeg/decode-start jpeg (mut planes) else switch {
+    TooBig = #done ?/TooBig;
   }
-  for (0i64 ..< 3) \c = {
-    Plane/ensure (mut planes[c]) needed;
+  mut decoding : Jpeg/Decoding = started;
+  loop {
+    switch Jpeg/decode-step jpeg colors bytes (mut decoding) (mut planes) (mut rgb) {
+      More = loop;
+      Done = ?/Done;
+    }
   }
-
-  for (0i64 ..< units-down) \unit-row = {
-    Jpeg/decode-unit-row jpeg bytes (mut reader) (mut dc-predictions) (mut planes);
-    first : i64 = unit-row * unit-height;
-    end : i64 = if (first + unit-height) < height { first + unit-height } else { height };
-    Jpeg/to-rgb jpeg colors planes (mut rgb) first end;
-  }
-
-  ?/Done
 }
 
 // Reads a block for `Jpeg/decode-eighth`: its DC coefficient is added to `dc-prediction` (the coefficient before the
@@ -1579,10 +1607,10 @@ photo/read-preview file bytes = {
   ?/Ok
 }
 
-// Loads the photo in the file `filename` into `rgb`, as `view` says.
-load-photo : {n : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 n -> ?(Failed Photo/Error | Ok Photo/Picture) ! IO + Timer;
-load-photo filename view scratch rgb = {
-  #done : ?(Failed Photo/Error | Ok Photo/Picture) -> ?(Failed Photo/Error | Ok Photo/Picture);
+// Reads the JPEG that `view` asks for from the file `filename` into `scratch.jpeg-bytes`, and parses its header.
+photo/read-jpeg : file/name, Photo/View, mut Photo/Scratch -> ?(Failed Photo/Error | Ok Jpeg/Header) ! IO;
+photo/read-jpeg filename view scratch = {
+  #done : ?(Failed Photo/Error | Ok Jpeg/Header) -> ?(Failed Photo/Error | Ok Jpeg/Header);
   #done x = x;
 
   Ok file = file/open filename else switch {
@@ -1609,25 +1637,108 @@ load-photo filename view scratch rgb = {
     Bad = #done (?/Failed Photo/Error/Bad);
     Unsupported = #done (?/Failed Photo/Error/Unsupported);
   }
+  ?/Ok jpeg
+}
+
+// Loads the photo in the file `filename` into `rgb`, as `view` says.
+load-photo : {n : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 n -> ?(Failed Photo/Error | Ok Photo/Picture) ! IO + Timer;
+load-photo filename view scratch rgb = {
+  #done : ?(Failed Photo/Error | Ok Photo/Picture) -> ?(Failed Photo/Error | Ok Photo/Picture);
+  #done x = x;
+
+  Ok jpeg = photo/read-jpeg filename view (mut scratch) else switch {
+    Failed reason = #done (?/Failed reason);
+  }
   Jpeg/render jpeg scratch.jpeg-bytes[0 ..] (Photo/Quality/shrink view.quality) (mut scratch.planes) (mut rgb)
 }
 
-// Loads and shows the photo and logs the times. If the preview can't be loaded, the photo shows at 1/8 instead; the
-// result is the view that was shown.
-show-photo : {r : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/View) ! IO + Timer + Console;
-show-photo name view scratch rgb = {
+// A photo being rendered at full size, a row of units at a time. The JPEG itself is in `Photo/Scratch`.
+Photo/Job : type = data (
+  jpeg : Jpeg/Header,
+  colors : Jpeg/Colors,
+  decoding : Jpeg/Decoding,
+  // When it started, in nanoseconds.
+  started : u64,
+);
+
+Photo/Progress : type {
+  | Running
+  | Finished Photo/Picture
+}
+
+// Starts rendering the photo in the file `filename` into `rgb`, as `view` says. Of the views, only the full-size ones
+// are left unfinished, and the job is in `jobs` for `Photo/Job/step`; the others are rendered at once. A job that was in
+// `jobs` is dropped.
+Photo/Job/start : {r : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 r, mut varray Photo/Job 1 -> ?(Failed Photo/Error | Ok Photo/Progress) ! IO + Timer;
+Photo/Job/start filename view scratch rgb jobs = {
+  #done : ?(Failed Photo/Error | Ok Photo/Progress) -> ?(Failed Photo/Error | Ok Photo/Progress);
+  #done x = x;
+
+  varray/clear (mut jobs);
+  Ok jpeg = photo/read-jpeg filename view (mut scratch) else switch {
+    Failed reason = #done (?/Failed reason);
+  }
+  if view.quality == Photo/Quality/Full {
+    Ok colors = Jpeg/colors jpeg 8 else switch {
+      TooWide = #done (?/Failed Photo/Error/TooWide);
+    }
+    Rgb/ensure (mut rgb) ((colors.width * cast i64 jpeg.height) * 3);
+    Ok decoding = Jpeg/decode-start jpeg (mut scratch.planes) else switch {
+      TooBig = #done (?/Failed Photo/Error/TooBig);
+    }
+    varray/push! (mut jobs) (Photo/Job (jpeg, colors, decoding, started = libc/clock_gettime_nsec_np libc/CLOCK_UPTIME_RAW));
+    ?/Ok Photo/Progress/Running
+  } else {
+    Ok picture = Jpeg/render jpeg scratch.jpeg-bytes[0 ..] (Photo/Quality/shrink view.quality) (mut scratch.planes) (mut rgb) else switch {
+      Failed reason = #done (?/Failed reason);
+    }
+    ?/Ok (Photo/Progress/Finished picture)
+  }
+}
+
+// Renders the next row of units of the job in `jobs`, which there must be one of. When it is the last, the job is gone.
+Photo/Job/step : {r : i64}. mut Photo/Scratch, mut varray u8 r, mut varray Photo/Job 1 -> Photo/Progress ! IO;
+Photo/Job/step scratch rgb jobs = {
+  switch Jpeg/decode-step jobs[0].jpeg jobs[0].colors scratch.jpeg-bytes[0 ..] (mut jobs[0].decoding) (mut scratch.planes) (mut rgb) {
+    More = Photo/Progress/Running;
+    Done = {
+      picture : Photo/Picture = Photo/Picture (
+        width = jobs[0].colors.width,
+        height = cast i64 jobs[0].jpeg.height,
+        decode-ns = libc/clock_gettime_nsec_np libc/CLOCK_UPTIME_RAW - jobs[0].started,
+      );
+      varray/clear (mut jobs);
+      Photo/Progress/Finished picture
+    };
+  }
+}
+
+// Shows `rgb`, the picture of the photo called `name`, in the window and logs the times.
+present-photo : {n : i64, r : i64}. array u8 n, Photo/View, Photo/Picture, array u8 r -> unit ! IO + Timer + Console;
+present-photo name view picture rgb = {
+  Timer/start();
+  plat/present rgb[0 ..] (cast! i32 picture.width) (cast! i32 picture.height);
+  log-photo name view picture.decode-ns Timer/stop();
+}
+
+// Starts showing the photo in the file `name`. The views that take a moment are left in `jobs` to be stepped, and the
+// others are shown at once. If the preview can't be loaded, the photo shows at 1/8 instead. The result is the view that
+// was started.
+show-photo : {r : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 r, mut varray Photo/Job 1 -> ?(Failed Photo/Error | Ok Photo/View) ! IO + Timer + Console;
+show-photo name view scratch rgb jobs = {
   #done : ?(Failed Photo/Error | Ok Photo/View) -> ?(Failed Photo/Error | Ok Photo/View);
   #done x = x;
 
-  Ok loaded = load-photo name view (mut scratch) (mut rgb) else Failed reason = {
+  Ok progress = Photo/Job/start name view (mut scratch) (mut rgb) (mut jobs) else Failed reason = {
     if view.source == Photo/Source/Preview {
-      #done (show-photo name (Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth)) (mut scratch) (mut rgb));
+      #done (show-photo name (Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth)) (mut scratch) (mut rgb) (mut jobs));
     }
     #done (?/Failed reason);
   }
-  Timer/start();
-  plat/present rgb[0 ..] (cast! i32 loaded.width) (cast! i32 loaded.height);
-  log-photo name.data[0 ..] view loaded.decode-ns Timer/stop();
+  switch progress {
+    Running = {};
+    Finished picture = present-photo name.data[0 ..] view picture rgb[0 ..];
+  }
   ?/Ok view
 }
 
@@ -1917,42 +2028,65 @@ Photo/List/path list index = {
 
 // Opens the window on the first of `list` and looks through it: the arrow keys go to the next and the previous photo,
 // space to the next view of the photo shown, and escape ends it.
-browse : {r : i64, s : i64}. Photo/List, Photo/View, mut Photo/Scratch, mut varray u8 r, mut Photo/Thumbnails, mut varray u8 s -> ?(Failed Photo/Error | Ok) ! IO + Timer + Console;
-browse list view scratch rgb thumbnails strip = {
+//
+// The loop only keeps track of what is wanted: a key says which photo and view, and drops whatever was being rendered.
+// The photo is started when no event is waiting, and a view that takes a moment goes a row of units at a time, with the
+// events looked at in between. When nothing is wanted, thumbnails are loaded. The picture in the window is never the
+// one being rendered: there are two screens, `back` is the one that is not shown.
+browse : {s : i64}. Photo/List, Photo/View, mut Photo/Scratch, mut Photo/Thumbnails, mut varray u8 s -> ?(Failed Photo/Error | Ok) ! IO + Timer + Console;
+browse list view scratch thumbnails strip = {
   #done : ?(Failed Photo/Error | Ok) -> ?(Failed Photo/Error | Ok);
   #done x = x;
 
   count : i64 = Photo/List/count list;
   Photo/Thumbnails/reset (mut thumbnails) count;
+  mut screens : array (varray u8 73_400_320) 2 = array/repeat varray/empty();
+  mut jobs : varray Photo/Job 1 = varray/empty();
   plat/open-window 800 600 "phpto\u{0}";
-  Ok first-name = Photo/List/path list 0 else switch {
-    Failed reason = #done (?/Failed reason);
-  }
-  Ok _ = show-photo first-name view (mut scratch) (mut rgb) else switch {
-    Failed reason = #done (?/Failed reason);
-  }
   Photo/Strip/show thumbnails 0 count 800 (mut strip);
 
   mut event : array i32 4 = array/repeat 0;
-  loop 0i64 view 800i64 \index current width = {
+  loop 0i64 view 800i64 0i64 true \index current width back wanted = {
     got : i32 = plat/poll-event (mut event);
     if got == 0 {
+      if wanted {
+        Ok name = Photo/List/path list index else switch {
+          Failed reason = #done (?/Failed reason);
+        }
+        Ok shown = show-photo name current (mut scratch) (mut screens[back]) (mut jobs) else switch {
+          Failed reason = #done (?/Failed reason);
+        }
+        // A photo shown at once is in the window now, so the other screen is the one to render into.
+        loop index shown width (if varray/len jobs == 0 { 1 - back } else { back }) false;
+      }
+      if varray/len jobs > 0 {
+        switch Photo/Job/step (mut scratch) (mut screens[back]) (mut jobs) {
+          Running = loop index current width back false;
+          Finished picture = {
+            Ok name = Photo/List/path list index else switch {
+              Failed reason = #done (?/Failed reason);
+            }
+            present-photo name.data[0 ..] current picture screens[back][0 ..];
+            loop index current width (1 - back) false;
+          }
+        }
+      }
       // Nothing to do: load the thumbnail nearest the photo shown that is not loaded yet.
       nearest : i64 = Photo/Thumbnails/nearest-untried thumbnails index count;
       if nearest >= 0 {
         Photo/Thumbnails/load list nearest (mut thumbnails) (mut scratch);
         Photo/Strip/show thumbnails index count width (mut strip);
-        loop index current width;
+        loop index current width back false;
       }
       _ = libc/usleep 10_000;
-      loop index current width;
+      loop index current width back false;
     }
     kind : i32 = event[0];
     key : i32 = event[1];
     if kind == 5 {
       new-width : i64 = cast i64 event[2];
       Photo/Strip/show thumbnails index count new-width (mut strip);
-      loop index current new-width;
+      loop index current new-width back wanted;
     }
     if (kind == 1) && ((key == 1)
       || (key == 2)
@@ -1962,11 +2096,7 @@ browse list view scratch rgb thumbnails strip = {
         key == 2 = (index + 1) % count;
         else index;
       };
-      // Space goes from the preview to a quarter to the whole photo and back.
       next-view : Photo/View = if key == 4 { Photo/View/next current } else { current };
-      Ok next-name = Photo/List/path list next else switch {
-        Failed reason = #done (?/Failed reason);
-      }
       // The photo itself takes a while to decode, so another photo's thumbnail is shown until it is. Not for the same
       // photo, where the picture on the screen is better.
       if (next != index) && (next-view.source == Photo/Source/Whole) {
@@ -1974,13 +2104,11 @@ browse list view scratch rgb thumbnails strip = {
         Photo/Thumbnails/show thumbnails next;
       }
       Photo/Strip/show thumbnails next count width (mut strip);
-      Ok _ = show-photo next-name next-view (mut scratch) (mut rgb) else switch {
-        Failed reason = #done (?/Failed reason);
-      }
-      loop next next-view width;
+      varray/clear (mut jobs);
+      loop next next-view width back true;
     }
     if (kind != 6) && ((kind != 1) || (key != 3)) {
-      loop index current width;
+      loop index current width back wanted;
     }
   }
   ?/Ok
