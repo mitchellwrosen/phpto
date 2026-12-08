@@ -1316,6 +1316,19 @@ plat/poll-event event = extern plat_poll_event event;
 plat/present : {n : i64}. array u8 n, i32, i32 -> unit ! IO;
 plat/present {n} rgb w h = extern plat_present rgb w h;
 
+// A sticker is a picture the platform keeps; the last argument of `plat/upload` is 0 to copy the pixels and 1 to read
+// them where they are, until the sticker is discarded. The number 0 is no sticker. The array of `plat/draw` is a list of
+// entries of six numbers each: the sticker, x, y, width and height in points from the top-left, and the filter (0 is
+// smooth, 1 is nearest), of which the first `count` count.
+plat/upload : {n : i64}. array u8 n, i32, i32, i32 -> i32 ! IO;
+plat/upload {n} rgb w h flags = extern plat_upload rgb w h flags;
+
+plat/discard : i32 -> unit ! IO;
+plat/discard sticker = extern plat_discard sticker;
+
+plat/draw : array i32 6, i32 -> unit ! IO;
+plat/draw entries count = extern plat_draw entries count;
+
 plat/present-strip : {n : i64}. array u8 n, i32, i32 -> unit ! IO;
 plat/present-strip {n} rgb w h = extern plat_present_strip rgb w h;
 
@@ -1713,31 +1726,70 @@ Photo/Job/step scratch rgb jobs = {
   }
 }
 
+// The picture in the window above the strip, as a sticker, and its size in pixels. The sticker 0 is none.
+Photo/OnScreen : type = data (
+  sticker : i32,
+  width : i64,
+  height : i64,
+);
+
+// Puts the picture on the window as large as fits above the strip, with its shape kept, in the middle of that.
+Photo/OnScreen/place : Photo/OnScreen, i64, i64 -> unit ! IO;
+Photo/OnScreen/place on-screen window-width window-height = {
+  mut entry : array i32 6 = array/repeat 0;
+  if on-screen.sticker == 0 {
+    plat/draw entry 0;
+  } else {
+    area-height : i64 = if window-height > Photo/Strip/height() { window-height - Photo/Strip/height() } else { 0 };
+    fits-width : bool = (on-screen.width * area-height) > (on-screen.height * window-width);
+    width : i64 = if fits-width { window-width } else { (on-screen.width * area-height) / on-screen.height };
+    height : i64 = if fits-width { (on-screen.height * window-width) / on-screen.width } else { area-height };
+    set entry[0] = on-screen.sticker;
+    set entry[1] = cast! i32 ((window-width - width) / 2);
+    set entry[2] = cast! i32 ((area-height - height) / 2);
+    set entry[3] = cast! i32 width;
+    set entry[4] = cast! i32 height;
+    plat/draw entry 1;
+  }
+}
+
+// Shows the `width` by `height` picture `pixels` in the window, and lets go of the one that was. The pixels are not
+// copied, so they must stay as they are until the next call.
+Photo/OnScreen/show : {n : i64}. mut Photo/OnScreen, array u8 n, i64, i64, i64, i64 -> unit ! IO;
+Photo/OnScreen/show on-screen pixels width height window-width window-height = {
+  previous : i32 = on-screen.sticker;
+  set on-screen = Photo/OnScreen (sticker = plat/upload pixels (cast! i32 width) (cast! i32 height) 1, width = width, height = height);
+  Photo/OnScreen/place on-screen window-width window-height;
+  if previous != 0 {
+    plat/discard previous;
+  }
+}
+
 // Shows `rgb`, the picture of the photo called `name`, in the window and logs the times.
-present-photo : {n : i64, r : i64}. array u8 n, Photo/View, Photo/Picture, array u8 r -> unit ! IO + Timer + Console;
-present-photo name view picture rgb = {
+present-photo : {n : i64, r : i64}. array u8 n, Photo/View, Photo/Picture, array u8 r, mut Photo/OnScreen, i64, i64 -> unit ! IO + Timer + Console;
+present-photo name view picture rgb on-screen window-width window-height = {
   Timer/start();
-  plat/present rgb[0 ..] (cast! i32 picture.width) (cast! i32 picture.height);
+  Photo/OnScreen/show (mut on-screen) rgb[0 ..< ((picture.width * picture.height) * 3)] picture.width picture.height window-width window-height;
   log-photo name view picture.decode-ns Timer/stop();
 }
 
 // Starts showing the photo in the file `name`. The views that take a moment are left in `jobs` to be stepped, and the
 // others are shown at once. If the preview can't be loaded, the photo shows at 1/8 instead. The result is the view that
 // was started.
-show-photo : {r : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 r, mut varray Photo/Job 1 -> ?(Failed Photo/Error | Ok Photo/View) ! IO + Timer + Console;
-show-photo name view scratch rgb jobs = {
+show-photo : {r : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 r, mut varray Photo/Job 1, mut Photo/OnScreen, i64, i64 -> ?(Failed Photo/Error | Ok Photo/View) ! IO + Timer + Console;
+show-photo name view scratch rgb jobs on-screen window-width window-height = {
   #done : ?(Failed Photo/Error | Ok Photo/View) -> ?(Failed Photo/Error | Ok Photo/View);
   #done x = x;
 
   Ok progress = Photo/Job/start name view (mut scratch) (mut rgb) (mut jobs) else Failed reason = {
     if view.source == Photo/Source/Preview {
-      #done (show-photo name (Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth)) (mut scratch) (mut rgb) (mut jobs));
+      #done (show-photo name (Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth)) (mut scratch) (mut rgb) (mut jobs) (mut on-screen) window-width window-height);
     }
     #done (?/Failed reason);
   }
   switch progress {
     Running = {};
-    Finished picture = present-photo name.data[0 ..] view picture rgb[0 ..];
+    Finished picture = present-photo name.data[0 ..] view picture rgb[0 ..] (mut on-screen) window-width window-height;
   }
   ?/Ok view
 }
@@ -1851,15 +1903,15 @@ Photo/Thumbnail/sum thumbnail = {
 
 // Shows the thumbnail of photo `index` in the window, if it has one. It stays as it is, in its slot, until the next
 // picture is shown.
-Photo/Thumbnails/show : Photo/Thumbnails, i64 -> unit ! IO;
-Photo/Thumbnails/show thumbnails index = {
+Photo/Thumbnails/show : Photo/Thumbnails, i64, mut Photo/OnScreen, i64, i64 -> unit ! IO;
+Photo/Thumbnails/show thumbnails index on-screen window-width window-height = {
   switch thumbnails.places[index] {
     Untried = {};
     Absent = {};
     Slot slot = {
       width : i64 = thumbnails.slots[slot].width;
       height : i64 = thumbnails.slots[slot].height;
-      plat/present thumbnails.slots[slot].pixels[0 ..< ((width * height) * 3)] (cast! i32 width) (cast! i32 height);
+      Photo/OnScreen/show (mut on-screen) thumbnails.slots[slot].pixels[0 ..< ((width * height) * 3)] width height window-width window-height;
     }
   }
 }
@@ -2042,32 +2094,33 @@ browse list view scratch thumbnails strip = {
   Photo/Thumbnails/reset (mut thumbnails) count;
   mut screens : array (varray u8 73_400_320) 2 = array/repeat varray/empty();
   mut jobs : varray Photo/Job 1 = varray/empty();
+  mut on-screen : Photo/OnScreen = Photo/OnScreen (sticker = 0, width = 0, height = 0);
   plat/open-window 800 600 "phpto\u{0}";
   Photo/Strip/show thumbnails 0 count 800 (mut strip);
 
   mut event : array i32 4 = array/repeat 0;
-  loop 0i64 view 800i64 0i64 true \index current width back wanted = {
+  loop 0i64 view 800i64 600i64 0i64 true \index current width height back wanted = {
     got : i32 = plat/poll-event (mut event);
     if got == 0 {
       if wanted {
         Ok name = Photo/List/path list index else switch {
           Failed reason = #done (?/Failed reason);
         }
-        Ok shown = show-photo name current (mut scratch) (mut screens[back]) (mut jobs) else switch {
+        Ok shown = show-photo name current (mut scratch) (mut screens[back]) (mut jobs) (mut on-screen) width height else switch {
           Failed reason = #done (?/Failed reason);
         }
         // A photo shown at once is in the window now, so the other screen is the one to render into.
-        loop index shown width (if varray/len jobs == 0 { 1 - back } else { back }) false;
+        loop index shown width height (if varray/len jobs == 0 { 1 - back } else { back }) false;
       }
       if varray/len jobs > 0 {
         switch Photo/Job/step (mut scratch) (mut screens[back]) (mut jobs) {
-          Running = loop index current width back false;
+          Running = loop index current width height back false;
           Finished picture = {
             Ok name = Photo/List/path list index else switch {
               Failed reason = #done (?/Failed reason);
             }
-            present-photo name.data[0 ..] current picture screens[back][0 ..];
-            loop index current width (1 - back) false;
+            present-photo name.data[0 ..] current picture screens[back][0 ..] (mut on-screen) width height;
+            loop index current width height (1 - back) false;
           }
         }
       }
@@ -2076,17 +2129,20 @@ browse list view scratch thumbnails strip = {
       if nearest >= 0 {
         Photo/Thumbnails/load list nearest (mut thumbnails) (mut scratch);
         Photo/Strip/show thumbnails index count width (mut strip);
-        loop index current width back false;
+        loop index current width height back false;
       }
       _ = libc/usleep 10_000;
-      loop index current width back false;
+      loop index current width height back false;
     }
     kind : i32 = event[0];
     key : i32 = event[1];
     if kind == 5 {
       new-width : i64 = cast i64 event[2];
+      new-height : i64 = cast i64 event[3];
       Photo/Strip/show thumbnails index count new-width (mut strip);
-      loop index current new-width back wanted;
+      // The platform no longer fits the picture to the window.
+      Photo/OnScreen/place on-screen new-width new-height;
+      loop index current new-width new-height back wanted;
     }
     // Holding a key repeats it, which is wanted for moving along but not for space.
     repeating : bool = (kind == 1) && (event[2] == 1);
@@ -2103,14 +2159,14 @@ browse list view scratch thumbnails strip = {
       // photo, where the picture on the screen is better.
       if (next != index) && (next-view.source == Photo/Source/Whole) {
         Photo/Thumbnails/load list next (mut thumbnails) (mut scratch);
-        Photo/Thumbnails/show thumbnails next;
+        Photo/Thumbnails/show thumbnails next (mut on-screen) width height;
       }
       Photo/Strip/show thumbnails next count width (mut strip);
       varray/clear (mut jobs);
-      loop next next-view width back true;
+      loop next next-view width height back true;
     }
     if (kind != 6) && ((kind != 1) || (key != 3)) {
-      loop index current width back wanted;
+      loop index current width height back wanted;
     }
   }
   ?/Ok

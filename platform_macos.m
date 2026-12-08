@@ -206,3 +206,116 @@ void plat_present_strip(const unsigned char *rgb, int w, int h) {
     CGImageRelease(image);
     CFRelease(data);
 }
+
+// ---- Stickers ----
+
+// How many stickers can exist at once, and how many entries a plat_draw can have. Plenty for a grid of thumbnails of what
+// is on screen; change them here if not.
+#define MAX_STICKERS 4096
+#define MAX_PLACEMENTS 1024
+
+// A sticker is a picture. `generation` goes up with each upload to a slot, so that a layer can tell a slot's new picture
+// from the old one, since a discarded number comes back.
+static CGImageRef g_stickers[MAX_STICKERS];
+static unsigned g_generation[MAX_STICKERS];
+
+// What each layer showed after the last plat_draw: the layers are made as they are needed, the first for the back.
+typedef struct {
+    CALayer *layer;
+    int sticker;
+    unsigned generation;
+    int x, y, w, h;
+    CGFloat height; // of the window, which the frame was worked out from
+    int filter;
+} Shown;
+
+static Shown g_shown[MAX_PLACEMENTS];
+static int g_shown_count;
+
+int plat_upload(const unsigned char *rgb, int w, int h, int flags) {
+    if (w <= 0 || h <= 0)
+        return 0;
+    for (int slot = 0; slot < MAX_STICKERS; slot++) {
+        if (g_stickers[slot] != NULL)
+            continue;
+        CFIndex length = (CFIndex)w * h * 3;
+        CFDataRef data = flags == PLAT_UPLOAD_NO_COPY ? CFDataCreateWithBytesNoCopy(NULL, rgb, length, kCFAllocatorNull)
+                                                      : CFDataCreate(NULL, rgb, length);
+        g_stickers[slot] = make_image(data, w, h);
+        CFRelease(data);
+        g_generation[slot]++;
+        return slot + 1;
+    }
+    return 0;
+}
+
+void plat_discard(int sticker) {
+    if (sticker < 1 || sticker > MAX_STICKERS || g_stickers[sticker - 1] == NULL)
+        return;
+    CGImageRelease(g_stickers[sticker - 1]);
+    g_stickers[sticker - 1] = NULL;
+}
+
+// Takes a layer off the window and lets go of its picture.
+static void hide(Shown *shown) {
+    [shown->layer setHidden:YES];
+    [shown->layer setContents:nil];
+    shown->sticker = 0;
+}
+
+void plat_draw(const PlatPlacement *list, int count) {
+    if (count > MAX_PLACEMENTS)
+        count = MAX_PLACEMENTS;
+    CGFloat height = [[g_window contentView] frame].size.height;
+    CALayer *root = [[g_window contentView] layer];
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (int i = 0; i < count; i++) {
+        const PlatPlacement *want = &list[i];
+        Shown *shown = &g_shown[i];
+        if (want->sticker < 1 || want->sticker > MAX_STICKERS || g_stickers[want->sticker - 1] == NULL) {
+            if (shown->layer != nil)
+                hide(shown);
+            continue;
+        }
+        if (shown->layer == nil) {
+            shown->layer = [CALayer layer];
+            [shown->layer setContentsGravity:kCAGravityResize];
+            // Above the layers of plat_present, and the later ones in front.
+            [shown->layer setZPosition:100 + i];
+            [root addSublayer:shown->layer];
+            shown->w = -1; // so that nothing is taken to be set already
+            shown->filter = -1;
+        }
+        unsigned generation = g_generation[want->sticker - 1];
+        if (shown->sticker != want->sticker || shown->generation != generation) {
+            [shown->layer setContents:(__bridge id)g_stickers[want->sticker - 1]];
+            shown->sticker = want->sticker;
+            shown->generation = generation;
+        }
+        if (shown->x != want->x || shown->y != want->y || shown->w != want->w || shown->h != want->h ||
+            shown->height != height) {
+            // The layer's origin is its bottom-left; the list's is the top-left.
+            [shown->layer setFrame:CGRectMake(want->x, height - want->y - want->h, want->w, want->h)];
+            shown->x = want->x;
+            shown->y = want->y;
+            shown->w = want->w;
+            shown->h = want->h;
+            shown->height = height;
+        }
+        if (shown->filter != want->filter) {
+            NSString *filter = want->filter == PLAT_FILTER_NEAREST ? kCAFilterNearest : kCAFilterLinear;
+            [shown->layer setMagnificationFilter:filter];
+            [shown->layer setMinificationFilter:filter];
+            shown->filter = want->filter;
+        }
+        [shown->layer setHidden:NO];
+    }
+    // Take off what the list no longer has.
+    for (int i = count; i < g_shown_count; i++)
+        hide(&g_shown[i]);
+    g_shown_count = count;
+    [CATransaction commit];
+    [CATransaction flush];
+}
