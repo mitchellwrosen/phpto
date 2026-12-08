@@ -9,6 +9,8 @@ enum {
     PLAT_EVENT_CLICK,
     PLAT_EVENT_RESIZE,
     PLAT_EVENT_QUIT,
+    PLAT_EVENT_SCALE, // x is how many pixels make a point on the display the window is on (1 or 2)
+    PLAT_EVENT_FOCUS_LOST, // the window is no longer the one keys go to; a key pressed in it may be let go of elsewhere
 };
 
 // Keys, named by physical position, not by the character they type.
@@ -18,26 +20,22 @@ enum {
     PLAT_KEY_RIGHT,
     PLAT_KEY_ESCAPE,
     PLAT_KEY_SPACE,
+    PLAT_KEY_UP,
+    PLAT_KEY_DOWN,
 };
 
 typedef struct {
     int kind; // PLAT_EVENT_*
     int key;  // key code, for key events
-    int x, y; // mouse position, or new size for RESIZE; for KEY_DOWN, x is 1 if the key is repeating from being held
+    int x, y; // mouse position, or new size for RESIZE; for KEY_DOWN, x is 1 if the key is repeating from being held;
+              // for SCALE, x is the scale
 } PlatEvent;
 
 void plat_open_window(int w, int h, const char *title);
 
-// Returns 1 and fills *out if an event was pending, else 0. Never blocks.
+// Returns 1 and fills *out if an event was pending, else 0. Never blocks. The first call after the window is open gives
+// a SCALE event, and another comes when the window moves to a display with a different scale.
 int plat_poll_event(PlatEvent *out);
-
-// Show a w*h RGB (3 bytes per pixel, no alpha) buffer in the window. The buffer is not copied: it must stay as it is
-// until the next call, or the end of the program.
-void plat_present(const unsigned char *rgb, int w, int h);
-
-// Show a w*h RGB buffer (same layout as above) in a strip along the bottom of the window: h pixels high, one pixel to a
-// point, at the left. The picture from plat_present gets the rest of the window above it. The buffer is copied.
-void plat_present_strip(const unsigned char *rgb, int w, int h);
 
 // ---- Stickers: pixels are handed over once, and the window is described by a list. ----
 //

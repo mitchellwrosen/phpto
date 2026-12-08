@@ -4,14 +4,11 @@
 
 static NSWindow *g_window;
 static BOOL g_quit_requested;
+static BOOL g_focus_lost;
 
 static int g_last_h;
 static int g_last_w;
-
-// The photo fills the window above the strip.
-static CALayer *g_main_layer;
-static CALayer *g_strip_layer;
-static int g_strip_h;
+static int g_last_scale; // 0 until the first SCALE event has been given
 
 @interface PlatDelegate : NSObject <NSWindowDelegate>
 @end
@@ -21,21 +18,12 @@ static int g_strip_h;
     g_quit_requested = YES;
     return NO;
 }
+- (void)windowDidResignKey:(NSNotification *)notification {
+    g_focus_lost = YES;
+}
 @end
 
 static PlatDelegate *g_delegate;
-
-static void layout_layers(void) {
-    NSSize size = [[g_window contentView] frame].size;
-    CGFloat strip = g_strip_h;
-    if (strip > size.height)
-        strip = size.height;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    [g_strip_layer setFrame:CGRectMake(0, 0, size.width, strip)];
-    [g_main_layer setFrame:CGRectMake(0, strip, size.width, size.height - strip)];
-    [CATransaction commit];
-}
 
 void plat_open_window(int w, int h, const char *title) {
     [NSApplication sharedApplication];
@@ -62,14 +50,6 @@ void plat_open_window(int w, int h, const char *title) {
     [[g_window contentView] setWantsLayer:YES];
     CALayer *root = [[g_window contentView] layer];
     [root setBackgroundColor:CGColorGetConstantColor(kCGColorBlack)];
-    g_main_layer = [CALayer layer];
-    [g_main_layer setContentsGravity:kCAGravityResizeAspect];
-    [g_main_layer setContentsScale:[g_window backingScaleFactor]];
-    [root addSublayer:g_main_layer];
-    g_strip_layer = [CALayer layer];
-    [g_strip_layer setContentsGravity:kCAGravityBottomLeft];
-    [g_strip_layer setMagnificationFilter:kCAFilterNearest];
-    [root addSublayer:g_strip_layer];
 
     [g_window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -78,7 +58,6 @@ void plat_open_window(int w, int h, const char *title) {
     NSSize size = [[g_window contentView] frame].size;
     g_last_w = (int)size.width;
     g_last_h = (int)size.height;
-    layout_layers();
 }
 
 static void mouse_pos(NSEvent *ev, int *x, int *y) {
@@ -98,6 +77,10 @@ static int translate_key(unsigned short code) {
         return PLAT_KEY_ESCAPE;
     case 49:
         return PLAT_KEY_SPACE;
+    case 126:
+        return PLAT_KEY_UP;
+    case 125:
+        return PLAT_KEY_DOWN;
     default:
         return PLAT_KEY_UNKNOWN;
     }
@@ -107,6 +90,19 @@ int plat_poll_event(PlatEvent *out) {
     if (g_quit_requested) {
         g_quit_requested = NO;
         *out = (PlatEvent){PLAT_EVENT_QUIT, 0, 0, 0};
+        return 1;
+    }
+
+    if (g_focus_lost) {
+        g_focus_lost = NO;
+        *out = (PlatEvent){PLAT_EVENT_FOCUS_LOST, 0, 0, 0};
+        return 1;
+    }
+
+    int scale = (int)lround([g_window backingScaleFactor]);
+    if (scale != g_last_scale) {
+        g_last_scale = scale;
+        *out = (PlatEvent){PLAT_EVENT_SCALE, 0, scale, 0};
         return 1;
     }
 
@@ -160,7 +156,6 @@ int plat_poll_event(PlatEvent *out) {
     if ((int)size.width != g_last_w || (int)size.height != g_last_h) {
         g_last_w = (int)size.width;
         g_last_h = (int)size.height;
-        layout_layers();
         *out = (PlatEvent){PLAT_EVENT_RESIZE, 0, g_last_w, g_last_h};
         return 1;
     }
@@ -178,89 +173,121 @@ static CGImageRef make_image(CFDataRef data, int w, int h) {
     return image;
 }
 
-// Sets a layer's picture at once, with no fade from the one before.
-static void set_picture(CALayer *layer, CGImageRef image) {
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    [layer setContents:(__bridge id)image];
-    [CATransaction commit];
-    [CATransaction flush];
-}
-
-void plat_present(const unsigned char *rgb, int w, int h) {
-    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, rgb, (CFIndex)w * h * 3, kCFAllocatorNull);
-    CGImageRef image = make_image(data, w, h);
-    set_picture(g_main_layer, image);
-    CGImageRelease(image);
-    CFRelease(data);
-}
-
-void plat_present_strip(const unsigned char *rgb, int w, int h) {
-    if (w <= 0 || h <= 0)
-        return;
-    CFDataRef data = CFDataCreate(NULL, rgb, (CFIndex)w * h * 3);
-    CGImageRef image = make_image(data, w, h);
-    g_strip_h = h;
-    layout_layers();
-    set_picture(g_strip_layer, image);
-    CGImageRelease(image);
-    CFRelease(data);
-}
-
 // ---- Stickers ----
 
-// How many stickers can exist at once, and how many entries a plat_draw can have. Plenty for a grid of thumbnails of what
-// is on screen; change them here if not.
-#define MAX_STICKERS 4096
+// How many stickers can exist at once, and how many entries a plat_draw can have. A sticker for each of the 4096
+// thumbnails of the app's store and some more; change them here if not.
+#define MAX_STICKERS 8192
 #define MAX_PLACEMENTS 1024
 
-// A sticker is a picture. `generation` goes up with each upload to a slot, so that a layer can tell a slot's new picture
-// from the old one, since a discarded number comes back.
-static CGImageRef g_stickers[MAX_STICKERS];
-static unsigned g_generation[MAX_STICKERS];
-
-// What each layer showed after the last plat_draw: the layers are made as they are needed, the first for the back.
+// A layer of Core Animation and what it was last given, so that a draw sets only what is different.
 typedef struct {
-    CALayer *layer;
-    int sticker;
-    unsigned generation;
+    CALayer *layer; // nil until it is first needed
+    CGImageRef contents;
     int x, y, w, h;
     CGFloat height; // of the window, which the frame was worked out from
+    int z;
     int filter;
+    BOOL visible;
+    unsigned epoch; // the plat_draw that last used it
 } Shown;
 
-static Shown g_shown[MAX_PLACEMENTS];
-static int g_shown_count;
+// A sticker is a picture, and the layer that shows it: it is given the picture once and the draw only moves it.
+typedef struct {
+    CGImageRef image; // NULL when the slot is free
+    Shown shown;
+} Sticker;
+
+static Sticker g_stickers[MAX_STICKERS];
+
+// A sticker that is in the list twice shows in the first place with its own layer, and in the others with these, which
+// are given their picture each time it differs.
+static Shown g_extras[MAX_PLACEMENTS];
+
+// The layers the last draw used, for taking off those that this one does not.
+static Shown *g_previous[MAX_PLACEMENTS];
+static int g_previous_count;
+static unsigned g_epoch;
 
 int plat_upload(const unsigned char *rgb, int w, int h, int flags) {
     if (w <= 0 || h <= 0)
         return 0;
     for (int slot = 0; slot < MAX_STICKERS; slot++) {
-        if (g_stickers[slot] != NULL)
+        if (g_stickers[slot].image != NULL)
             continue;
         CFIndex length = (CFIndex)w * h * 3;
         CFDataRef data = flags == PLAT_UPLOAD_NO_COPY ? CFDataCreateWithBytesNoCopy(NULL, rgb, length, kCFAllocatorNull)
                                                       : CFDataCreate(NULL, rgb, length);
-        g_stickers[slot] = make_image(data, w, h);
+        g_stickers[slot].image = make_image(data, w, h);
         CFRelease(data);
-        g_generation[slot]++;
         return slot + 1;
     }
     return 0;
 }
 
 void plat_discard(int sticker) {
-    if (sticker < 1 || sticker > MAX_STICKERS || g_stickers[sticker - 1] == NULL)
+    if (sticker < 1 || sticker > MAX_STICKERS || g_stickers[sticker - 1].image == NULL)
         return;
-    CGImageRelease(g_stickers[sticker - 1]);
-    g_stickers[sticker - 1] = NULL;
+    Sticker *s = &g_stickers[sticker - 1];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [s->shown.layer removeFromSuperlayer];
+    [CATransaction commit];
+    CGImageRelease(s->image);
+    *s = (Sticker){0};
 }
 
-// Takes a layer off the window and lets go of its picture.
-static void hide(Shown *shown) {
+// Puts a layer where the entry says, setting only what is different from what it has.
+static void place(Shown *shown, CALayer *root, CGImageRef image, const PlatPlacement *want, int z, CGFloat height) {
+    if (shown->layer == nil) {
+        shown->layer = [CALayer layer];
+        [shown->layer setContentsGravity:kCAGravityResize];
+        [shown->layer setHidden:YES];
+        [root addSublayer:shown->layer];
+        shown->w = -1; // so that nothing is taken to be set already
+        shown->filter = -1;
+        shown->z = -1;
+    }
+    if (shown->contents != image) {
+        [shown->layer setContents:(__bridge id)image];
+        shown->contents = image;
+    }
+    if (shown->x != want->x || shown->y != want->y || shown->w != want->w || shown->h != want->h ||
+        shown->height != height) {
+        // The layer's origin is its bottom-left; the list's is the top-left.
+        [shown->layer setFrame:CGRectMake(want->x, height - want->y - want->h, want->w, want->h)];
+        shown->x = want->x;
+        shown->y = want->y;
+        shown->w = want->w;
+        shown->h = want->h;
+        shown->height = height;
+    }
+    if (shown->z != z) {
+        [shown->layer setZPosition:z];
+        shown->z = z;
+    }
+    if (shown->filter != want->filter) {
+        NSString *filter = want->filter == PLAT_FILTER_NEAREST ? kCAFilterNearest : kCAFilterLinear;
+        [shown->layer setMagnificationFilter:filter];
+        [shown->layer setMinificationFilter:filter];
+        shown->filter = want->filter;
+    }
+    if (!shown->visible) {
+        [shown->layer setHidden:NO];
+        shown->visible = YES;
+    }
+}
+
+static void take_off(Shown *shown, BOOL is_extra) {
+    if (shown->layer == nil || !shown->visible)
+        return;
     [shown->layer setHidden:YES];
-    [shown->layer setContents:nil];
-    shown->sticker = 0;
+    shown->visible = NO;
+    if (is_extra) {
+        // An extra layer is not left holding a picture that may be discarded.
+        [shown->layer setContents:nil];
+        shown->contents = NULL;
+    }
 }
 
 void plat_draw(const PlatPlacement *list, int count) {
@@ -268,54 +295,34 @@ void plat_draw(const PlatPlacement *list, int count) {
         count = MAX_PLACEMENTS;
     CGFloat height = [[g_window contentView] frame].size.height;
     CALayer *root = [[g_window contentView] layer];
+    unsigned epoch = ++g_epoch;
+    Shown *used[MAX_PLACEMENTS];
+    int used_count = 0;
+    int extras = 0;
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (int i = 0; i < count; i++) {
         const PlatPlacement *want = &list[i];
-        Shown *shown = &g_shown[i];
-        if (want->sticker < 1 || want->sticker > MAX_STICKERS || g_stickers[want->sticker - 1] == NULL) {
-            if (shown->layer != nil)
-                hide(shown);
+        if (want->sticker < 1 || want->sticker > MAX_STICKERS || g_stickers[want->sticker - 1].image == NULL)
             continue;
-        }
-        if (shown->layer == nil) {
-            shown->layer = [CALayer layer];
-            [shown->layer setContentsGravity:kCAGravityResize];
-            // Above the layers of plat_present, and the later ones in front.
-            [shown->layer setZPosition:100 + i];
-            [root addSublayer:shown->layer];
-            shown->w = -1; // so that nothing is taken to be set already
-            shown->filter = -1;
-        }
-        unsigned generation = g_generation[want->sticker - 1];
-        if (shown->sticker != want->sticker || shown->generation != generation) {
-            [shown->layer setContents:(__bridge id)g_stickers[want->sticker - 1]];
-            shown->sticker = want->sticker;
-            shown->generation = generation;
-        }
-        if (shown->x != want->x || shown->y != want->y || shown->w != want->w || shown->h != want->h ||
-            shown->height != height) {
-            // The layer's origin is its bottom-left; the list's is the top-left.
-            [shown->layer setFrame:CGRectMake(want->x, height - want->y - want->h, want->w, want->h)];
-            shown->x = want->x;
-            shown->y = want->y;
-            shown->w = want->w;
-            shown->h = want->h;
-            shown->height = height;
-        }
-        if (shown->filter != want->filter) {
-            NSString *filter = want->filter == PLAT_FILTER_NEAREST ? kCAFilterNearest : kCAFilterLinear;
-            [shown->layer setMagnificationFilter:filter];
-            [shown->layer setMinificationFilter:filter];
-            shown->filter = want->filter;
-        }
-        [shown->layer setHidden:NO];
+        Sticker *sticker = &g_stickers[want->sticker - 1];
+        Shown *shown = &sticker->shown;
+        BOOL is_extra = shown->epoch == epoch;
+        if (is_extra)
+            shown = &g_extras[extras++];
+        shown->epoch = epoch;
+        place(shown, root, sticker->image, want, i, height);
+        used[used_count++] = shown;
     }
     // Take off what the list no longer has.
-    for (int i = count; i < g_shown_count; i++)
-        hide(&g_shown[i]);
-    g_shown_count = count;
+    for (int i = 0; i < g_previous_count; i++) {
+        if (g_previous[i]->epoch != epoch)
+            take_off(g_previous[i], g_previous[i] >= g_extras && g_previous[i] < g_extras + MAX_PLACEMENTS);
+    }
+    for (int i = 0; i < used_count; i++)
+        g_previous[i] = used[i];
+    g_previous_count = used_count;
     [CATransaction commit];
     [CATransaction flush];
 }

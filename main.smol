@@ -25,8 +25,7 @@ main _ = {
 
   mut scratch : Photo/Scratch = Photo/Scratch (jpeg-bytes = varray/empty(), planes = array/repeat varray/empty());
   mut rgb : varray u8 73_400_320 = varray/empty();
-  mut thumbnails : Photo/Thumbnails = Photo/Thumbnails (places = varray/empty(), slots = varray/empty(), render = varray/empty());
-  mut strip : varray u8 16_777_216 = varray/empty();
+  mut thumbnails : Photo/Thumbnails = Photo/Thumbnails (places = varray/empty(), slots = varray/empty(), stickers = varray/empty(), render = varray/empty());
 
   // Only the window and the modes named for it use the photo's preview; the others test the decoders.
   view : Photo/View = switch mode {
@@ -50,7 +49,7 @@ main _ = {
 
   switch mode {
     "" = {
-      Ok = browse list view (mut scratch) (mut thumbnails) (mut strip) else switch {
+      Ok = browse list view (mut scratch) (mut thumbnails) else switch {
         Failed reason = #fail reason;
       }
     }
@@ -1313,9 +1312,6 @@ plat/open-window {n} w h title = extern plat_open_window w h title;
 plat/poll-event : mut array i32 4 -> i32 ! IO;
 plat/poll-event event = extern plat_poll_event event;
 
-plat/present : {n : i64}. array u8 n, i32, i32 -> unit ! IO;
-plat/present {n} rgb w h = extern plat_present rgb w h;
-
 // A sticker is a picture the platform keeps; the last argument of `plat/upload` is 0 to copy the pixels and 1 to read
 // them where they are, until the sticker is discarded. The number 0 is no sticker. The array of `plat/draw` is a list of
 // entries of six numbers each: the sticker, x, y, width and height in points from the top-left, and the filter (0 is
@@ -1326,11 +1322,8 @@ plat/upload {n} rgb w h flags = extern plat_upload rgb w h flags;
 plat/discard : i32 -> unit ! IO;
 plat/discard sticker = extern plat_discard sticker;
 
-plat/draw : array i32 6, i32 -> unit ! IO;
-plat/draw entries count = extern plat_draw entries count;
-
-plat/present-strip : {n : i64}. array u8 n, i32, i32 -> unit ! IO;
-plat/present-strip {n} rgb w h = extern plat_present_strip rgb w h;
+plat/draw : {n : i64}. array i32 n, i32 -> unit ! IO;
+plat/draw {n} entries count = extern plat_draw entries count;
 
 libc/usleep : u32 -> i32 ! IO;
 libc/usleep microseconds = extern usleep microseconds;
@@ -1726,70 +1719,186 @@ Photo/Job/step scratch rgb jobs = {
   }
 }
 
-// The picture in the window above the strip, as a sticker, and its size in pixels. The sticker 0 is none.
+// Stickers of one grey each, which are stretched to what is wanted: the grid's background, a thumbnail not loaded yet, a
+// thumbnail that could not be, and the outline of the selected one.
+Photo/Colors : type = data (
+  background : i32,
+  untried : i32,
+  absent : i32,
+  outline : i32,
+);
+
+Photo/Colors/grey : u8 -> i32 ! IO;
+Photo/Colors/grey grey = {
+  pixel : array u8 3 = array/repeat grey;
+  plat/upload pixel 1 1 0
+}
+
+Photo/Colors/make : unit -> Photo/Colors ! IO;
+Photo/Colors/make _ = Photo/Colors (background = Photo/Colors/grey 24, untried = Photo/Colors/grey 44, absent = Photo/Colors/grey 70, outline = Photo/Colors/grey 230);
+
+// What is in the window apart from the thumbnails: the picture above the grid, as a sticker (0 is none) and its size
+// in pixels, and the colours.
 Photo/OnScreen : type = data (
+  sticker : i32,
+  width : i64,
+  height : i64,
+  colors : Photo/Colors,
+);
+
+// Where the window is: photo `selected` of `count` is the one shown, in a window `width` by `height` points.
+Photo/Layout : type = data (
+  selected : i64,
+  count : i64,
+  width : i64,
+  height : i64,
+);
+
+// A size in points.
+Photo/Size : type = data (
+  width : i64,
+  height : i64,
+);
+
+// A thumbnail's sticker and its size in points.
+Photo/Cell : type = data (
   sticker : i32,
   width : i64,
   height : i64,
 );
 
-// Puts the picture on the window as large as fits above the strip, with its shape kept, in the middle of that.
-Photo/OnScreen/place : Photo/OnScreen, i64, i64 -> unit ! IO;
-Photo/OnScreen/place on-screen window-width window-height = {
-  mut entry : array i32 6 = array/repeat 0;
-  if on-screen.sticker == 0 {
-    plat/draw entry 0;
+// Adds an entry to the list for `plat/draw` as number `at`, and says the number of the next. A list that is full takes no more.
+Photo/Window/add : mut array i32 1536, i64, i32, i64, i64, i64, i64, i32 -> i64;
+Photo/Window/add entries at sticker x y w h filter = {
+  if at < 256 {
+    set entries[at * 6] = sticker;
+    set entries[(at * 6) + 1] = cast! i32 x;
+    set entries[(at * 6) + 2] = cast! i32 y;
+    set entries[(at * 6) + 3] = cast! i32 w;
+    set entries[(at * 6) + 4] = cast! i32 h;
+    set entries[(at * 6) + 5] = filter;
+    at + 1
   } else {
-    area-height : i64 = if window-height > Photo/Strip/height() { window-height - Photo/Strip/height() } else { 0 };
-    fits-width : bool = (on-screen.width * area-height) > (on-screen.height * window-width);
-    width : i64 = if fits-width { window-width } else { (on-screen.width * area-height) / on-screen.height };
-    height : i64 = if fits-width { (on-screen.height * window-width) / on-screen.width } else { area-height };
-    set entry[0] = on-screen.sticker;
-    set entry[1] = cast! i32 ((window-width - width) / 2);
-    set entry[2] = cast! i32 ((area-height - height) / 2);
-    set entry[3] = cast! i32 width;
-    set entry[4] = cast! i32 height;
-    plat/draw entry 1;
+    at
   }
 }
 
-// Shows the `width` by `height` picture `pixels` in the window, and lets go of the one that was. The pixels are not
+// The size a `width` by `height` picture has when made as large as fits in `box-width` by `box-height`, with its shape
+// kept.
+Photo/Window/fit : i64, i64, i64, i64 -> Photo/Size;
+Photo/Window/fit width height box-width box-height = {
+  if (width * box-height) > (height * box-width) {
+    Photo/Size (width = box-width, height = (height * box-width) / width)
+  } else {
+    Photo/Size (width = (width * box-height) / height, height = box-height)
+  }
+}
+
+// Adds the picture, as large as fits above the grid, in the middle of that.
+Photo/Window/add-picture : mut array i32 1536, i64, Photo/OnScreen, Photo/Layout -> i64;
+Photo/Window/add-picture entries at on-screen layout = {
+  if on-screen.sticker == 0 {
+    at
+  } else {
+    area-height : i64 = if layout.height > Photo/Grid/height() { layout.height - Photo/Grid/height() } else { 0 };
+    size : Photo/Size = Photo/Window/fit on-screen.width on-screen.height layout.width area-height;
+    Photo/Window/add (mut entries) at on-screen.sticker ((layout.width - size.width) / 2) ((area-height - size.height) / 2) size.width size.height 0
+  }
+}
+
+// What the cell of photo `index` shows: its thumbnail as large as fits in the cell, or a grey rectangle the size of the cell.
+Photo/Window/cell : Photo/Thumbnails, Photo/Colors, i64 -> Photo/Cell;
+Photo/Window/cell thumbnails colors index = {
+  switch thumbnails.places[index] {
+    Untried = Photo/Cell (sticker = colors.untried, width = Photo/Grid/cell-width(), height = Photo/Grid/cell-height());
+    Absent = Photo/Cell (sticker = colors.absent, width = Photo/Grid/cell-width(), height = Photo/Grid/cell-height());
+    Slot slot = {
+      if thumbnails.stickers[slot] == 0 {
+        Photo/Cell (sticker = colors.absent, width = Photo/Grid/cell-width(), height = Photo/Grid/cell-height())
+      } else {
+        size : Photo/Size = Photo/Window/fit thumbnails.slots[slot].width thumbnails.slots[slot].height Photo/Grid/cell-width() Photo/Grid/cell-height();
+        Photo/Cell (sticker = thumbnails.stickers[slot], width = size.width, height = size.height)
+      }
+    }
+  }
+}
+
+// Adds the grid along the bottom: the background, and three rows of cells with the selected photo's row in the middle,
+// unless that would show rows before the first or after the last. The selected one is outlined.
+Photo/Window/add-grid : mut array i32 1536, i64, Photo/Thumbnails, Photo/Colors, Photo/Layout -> i64;
+Photo/Window/add-grid entries at thumbnails colors layout = {
+  height : i64 = Photo/Grid/height();
+  top : i64 = if layout.height > height { layout.height - height } else { 0 };
+  columns : i64 = Photo/Grid/columns layout.width;
+  visible : Photo/Grid/Visible = Photo/Grid/visible layout;
+  margin : i64 = if layout.width > (columns * Photo/Grid/pitch-x()) { (layout.width - (columns * Photo/Grid/pitch-x())) / 2 } else { 0 };
+  after-background : i64 = Photo/Window/add (mut entries) at colors.background 0 top layout.width height 1;
+  loop visible.first after-background \index next = {
+    if index < visible.end {
+      cell : Photo/Cell = Photo/Window/cell thumbnails colors index;
+      // The cell, in its place in the grid, and the thumbnail in the middle of that.
+      x : i64 = ((margin + ((index % columns) * Photo/Grid/pitch-x())) + ((Photo/Grid/pitch-x() - cell.width) / 2));
+      y : i64 = (top + (((index / columns) - visible.first-row) * Photo/Grid/pitch-y())) + ((Photo/Grid/pitch-y() - cell.height) / 2);
+      after-outline : i64 = if index == layout.selected {
+        Photo/Window/add (mut entries) next colors.outline (x - 2) (y - 2) (cell.width + 4) (cell.height + 4) 1
+      } else {
+        next
+      };
+      loop (index + 1) (Photo/Window/add (mut entries) after-outline cell.sticker x y cell.width cell.height 1);
+    } else {
+      next
+    }
+  }
+}
+
+// Makes the window show the picture and the grid. This is all of what is on it: whatever it showed before and is not
+// here is taken off.
+Photo/Window/draw : Photo/OnScreen, Photo/Thumbnails, Photo/Layout -> unit ! IO;
+Photo/Window/draw on-screen thumbnails layout = {
+  mut entries : array i32 1536 = array/repeat 0;
+  after-picture : i64 = Photo/Window/add-picture (mut entries) 0 on-screen layout;
+  count : i64 = Photo/Window/add-grid (mut entries) after-picture thumbnails on-screen.colors layout;
+  plat/draw entries (cast! i32 count);
+}
+
+// Shows the `width` by `height` picture `pixels` above the grid, and lets go of the one that was. The pixels are not
 // copied, so they must stay as they are until the next call.
-Photo/OnScreen/show : {n : i64}. mut Photo/OnScreen, array u8 n, i64, i64, i64, i64 -> unit ! IO;
-Photo/OnScreen/show on-screen pixels width height window-width window-height = {
+Photo/OnScreen/show : {n : i64}. mut Photo/OnScreen, array u8 n, i64, i64, Photo/Thumbnails, Photo/Layout -> unit ! IO;
+Photo/OnScreen/show on-screen pixels width height thumbnails layout = {
   previous : i32 = on-screen.sticker;
-  set on-screen = Photo/OnScreen (sticker = plat/upload pixels (cast! i32 width) (cast! i32 height) 1, width = width, height = height);
-  Photo/OnScreen/place on-screen window-width window-height;
+  colors : Photo/Colors = on-screen.colors;
+  set on-screen = Photo/OnScreen (sticker = plat/upload pixels (cast! i32 width) (cast! i32 height) 1, width = width, height = height, colors = colors);
+  Photo/Window/draw on-screen thumbnails layout;
   if previous != 0 {
     plat/discard previous;
   }
 }
 
 // Shows `rgb`, the picture of the photo called `name`, in the window and logs the times.
-present-photo : {n : i64, r : i64}. array u8 n, Photo/View, Photo/Picture, array u8 r, mut Photo/OnScreen, i64, i64 -> unit ! IO + Timer + Console;
-present-photo name view picture rgb on-screen window-width window-height = {
+present-photo : {n : i64, r : i64}. array u8 n, Photo/View, Photo/Picture, array u8 r, mut Photo/OnScreen, Photo/Thumbnails, Photo/Layout -> unit ! IO + Timer + Console;
+present-photo name view picture rgb on-screen thumbnails layout = {
   Timer/start();
-  Photo/OnScreen/show (mut on-screen) rgb[0 ..< ((picture.width * picture.height) * 3)] picture.width picture.height window-width window-height;
+  Photo/OnScreen/show (mut on-screen) rgb[0 ..< ((picture.width * picture.height) * 3)] picture.width picture.height thumbnails layout;
   log-photo name view picture.decode-ns Timer/stop();
 }
 
 // Starts showing the photo in the file `name`. The views that take a moment are left in `jobs` to be stepped, and the
 // others are shown at once. If the preview can't be loaded, the photo shows at 1/8 instead. The result is the view that
 // was started.
-show-photo : {r : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 r, mut varray Photo/Job 1, mut Photo/OnScreen, i64, i64 -> ?(Failed Photo/Error | Ok Photo/View) ! IO + Timer + Console;
-show-photo name view scratch rgb jobs on-screen window-width window-height = {
+show-photo : {r : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 r, mut varray Photo/Job 1, mut Photo/OnScreen, Photo/Thumbnails, Photo/Layout -> ?(Failed Photo/Error | Ok Photo/View) ! IO + Timer + Console;
+show-photo name view scratch rgb jobs on-screen thumbnails layout = {
   #done : ?(Failed Photo/Error | Ok Photo/View) -> ?(Failed Photo/Error | Ok Photo/View);
   #done x = x;
 
   Ok progress = Photo/Job/start name view (mut scratch) (mut rgb) (mut jobs) else Failed reason = {
     if view.source == Photo/Source/Preview {
-      #done (show-photo name (Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth)) (mut scratch) (mut rgb) (mut jobs) (mut on-screen) window-width window-height);
+      #done (show-photo name (Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth)) (mut scratch) (mut rgb) (mut jobs) (mut on-screen) thumbnails layout);
     }
     #done (?/Failed reason);
   }
   switch progress {
     Running = {};
-    Finished picture = present-photo name.data[0 ..] view picture rgb[0 ..] (mut on-screen) window-width window-height;
+    Finished picture = present-photo name.data[0 ..] view picture rgb[0 ..] (mut on-screen) thumbnails layout;
   }
   ?/Ok view
 }
@@ -1814,6 +1923,8 @@ Photo/Place : type {
 Photo/Thumbnails : type = data (
   places : varray Photo/Place 16_384,
   slots : varray Photo/Thumbnail 4096,
+  // The sticker of each slot's picture, which the platform reads where it is in the slot.
+  stickers : varray i32 4096,
   // Where a thumbnail is rendered before it goes in a slot.
   render : varray u8 16_777_216,
 );
@@ -1823,6 +1934,7 @@ Photo/Thumbnails/reset : mut Photo/Thumbnails, i64 -> unit;
 Photo/Thumbnails/reset thumbnails count = {
   varray/clear (mut thumbnails.places);
   varray/clear (mut thumbnails.slots);
+  varray/clear (mut thumbnails.stickers);
   for (0i64 ..< count) \_ = {
     varray/push! (mut thumbnails.places) Photo/Place/Untried;
   }
@@ -1837,26 +1949,39 @@ Photo/Thumbnails/untried? thumbnails index = {
   }
 }
 
-// The photo nearest to `index` whose thumbnail was not tried, or -1 if all of `count` were.
-Photo/Thumbnails/nearest-untried : Photo/Thumbnails, i64, i64 -> i64;
-Photo/Thumbnails/nearest-untried thumbnails index count = {
+// The photo nearest to `index` whose thumbnail was not tried, among `low` up to but not `high`, or -1 if all were.
+Photo/Thumbnails/nearest-untried : Photo/Thumbnails, i64, i64, i64 -> i64;
+Photo/Thumbnails/nearest-untried thumbnails index low high = {
   #done : i64 -> i64;
   #done x = x;
 
   loop 0i64 \distance = {
-    if distance < count {
+    if distance < (high - low) {
       after : i64 = index + distance;
-      if (after < count) && Photo/Thumbnails/untried? thumbnails after {
+      if (after < high) && Photo/Thumbnails/untried? thumbnails after {
         #done after;
       }
       before : i64 = index - distance;
-      if (before >= 0) && Photo/Thumbnails/untried? thumbnails before {
+      if (before >= low) && Photo/Thumbnails/untried? thumbnails before {
         #done before;
       }
       loop (distance + 1);
     }
   }
   -1
+}
+
+// The photo whose thumbnail to load next, or -1 if all were tried: the one in view nearest the selected, and when those
+// are all tried, the nearest to it of the rest.
+Photo/Thumbnails/next : Photo/Thumbnails, Photo/Layout -> i64;
+Photo/Thumbnails/next thumbnails layout = {
+  visible : Photo/Grid/Visible = Photo/Grid/visible layout;
+  inside : i64 = Photo/Thumbnails/nearest-untried thumbnails layout.selected visible.first visible.end;
+  if inside >= 0 {
+    inside
+  } else {
+    Photo/Thumbnails/nearest-untried thumbnails layout.selected 0 layout.count
+  }
 }
 
 // Loads the thumbnail of photo `index` of `list`, unless that was tried.
@@ -1888,6 +2013,8 @@ Photo/Thumbnails/render list index thumbnails scratch = {
   }
   varray/push! (mut thumbnails.slots) (Photo/Thumbnail (width = loaded.width, height = loaded.height, pixels = varray/empty()));
   varray/append! (mut thumbnails.slots[slot].pixels) thumbnails.render[0 ..< bytes];
+  sticker : i32 = plat/upload thumbnails.slots[slot].pixels[0 ..< bytes] (cast! i32 loaded.width) (cast! i32 loaded.height) 1;
+  varray/push! (mut thumbnails.stickers) sticker;
   Photo/Place/Slot slot
 }
 
@@ -1903,106 +2030,72 @@ Photo/Thumbnail/sum thumbnail = {
 
 // Shows the thumbnail of photo `index` in the window, if it has one. It stays as it is, in its slot, until the next
 // picture is shown.
-Photo/Thumbnails/show : Photo/Thumbnails, i64, mut Photo/OnScreen, i64, i64 -> unit ! IO;
-Photo/Thumbnails/show thumbnails index on-screen window-width window-height = {
+Photo/Thumbnails/show : Photo/Thumbnails, i64, mut Photo/OnScreen, Photo/Layout -> unit ! IO;
+Photo/Thumbnails/show thumbnails index on-screen layout = {
   switch thumbnails.places[index] {
-    Untried = {};
-    Absent = {};
+    Untried = Photo/Window/draw on-screen thumbnails layout;
+    Absent = Photo/Window/draw on-screen thumbnails layout;
     Slot slot = {
       width : i64 = thumbnails.slots[slot].width;
       height : i64 = thumbnails.slots[slot].height;
-      Photo/OnScreen/show (mut on-screen) thumbnails.slots[slot].pixels[0 ..< ((width * height) * 3)] width height window-width window-height;
+      Photo/OnScreen/show (mut on-screen) thumbnails.slots[slot].pixels[0 ..< ((width * height) * 3)] width height thumbnails layout;
     }
   }
 }
 
-// The strip of thumbnails along the bottom of the window, as a picture. Each photo has a cell that is `pitch` pixels
-// wide, and the strip scrolls to keep the selected photo in the middle.
-Photo/Strip/height : unit -> i64;
-Photo/Strip/height _ = 216;
+// The grid of thumbnails along the bottom of the window: three rows of cells of a fixed size, as many columns as fit
+// the window's width, and a gap round each cell. The sizes are in points.
+Photo/Grid/cell-width : unit -> i64;
+Photo/Grid/cell-width _ = 102;
 
-Photo/Strip/pitch : unit -> i64;
-Photo/Strip/pitch _ = 216;
+Photo/Grid/cell-height : unit -> i64;
+Photo/Grid/cell-height _ = 68;
 
-// Fills the rectangle at `x`, `y`, `w` by `h` with grey, where it is inside the strip, which is `width` wide.
-Photo/Strip/fill : {r : i64}. mut varray u8 r, i64, i64, i64, i64, i64, u8 -> unit;
-Photo/Strip/fill strip width x y w h grey = {
-  height : i64 = Photo/Strip/height();
-  for (0i64 ..< h) \row = {
-    for (0i64 ..< w) \column = {
-      px : i64 = x + column;
-      py : i64 = y + row;
-      if (px >= 0) && (px < width) && (py >= 0) && (py < height) {
-        at : i64 = ((py * width) + px) * 3;
-        set strip[at] = grey;
-        set strip[at + 1] = grey;
-        set strip[at + 2] = grey;
-      }
-    }
-  }
+Photo/Grid/pitch-x : unit -> i64;
+Photo/Grid/pitch-x _ = 106;
+
+Photo/Grid/pitch-y : unit -> i64;
+Photo/Grid/pitch-y _ = 72;
+
+Photo/Grid/height : unit -> i64;
+Photo/Grid/height _ = 216;
+
+// The photo a row down from `index`, in a grid `columns` wide of `count` photos: the same column, or the last photo if
+// the row below is short, and `index` itself in the last row.
+Photo/Grid/down : i64, i64, i64 -> i64;
+Photo/Grid/down index columns count = when {
+  (index / columns) == ((count - 1) / columns) = index;
+  (index + columns) < count = index + columns;
+  else count - 1;
+};
+
+// The rows of the grid in view: the row the first is in, and the photos from `first` up to but not `end`.
+Photo/Grid/Visible : type = data (
+  first-row : i64,
+  first : i64,
+  end : i64,
+);
+
+// What is in view for `layout`: three rows, with the selected photo's row in the middle, unless that would show rows
+// before the first or after the last.
+Photo/Grid/visible : Photo/Layout -> Photo/Grid/Visible;
+Photo/Grid/visible layout = {
+  columns : i64 = Photo/Grid/columns layout.width;
+  rows : i64 = (layout.count + (columns - 1)) / columns;
+  wanted-row : i64 = (layout.selected / columns) - 1;
+  last-first-row : i64 = if rows > 3 { rows - 3 } else { 0 };
+  first-row : i64 = when {
+    wanted-row < 0 = 0;
+    wanted-row > last-first-row = last-first-row;
+    else wanted-row;
+  };
+  end : i64 = (first-row + 3) * columns;
+  Photo/Grid/Visible (first-row = first-row, first = first-row * columns, end = if end < layout.count { end } else { layout.count })
 }
 
-// A thumbnail that is not there, as a grey rectangle the size of a typical one, in the cell that starts at `x`.
-Photo/Strip/placeholder : {r : i64}. mut varray u8 r, i64, i64, bool, u8 -> unit;
-Photo/Strip/placeholder strip width x selected grey = {
-  left : i64 = x + ((Photo/Strip/pitch() - 203) / 2);
-  top : i64 = (Photo/Strip/height() - 135) / 2;
-  if selected {
-    Photo/Strip/fill (mut strip) width (left - 3) (top - 3) 209 141 230;
-  }
-  Photo/Strip/fill (mut strip) width left top 203 135 grey;
-}
-
-// Draws the strip, `width` pixels wide, for photo `selected` of `count`.
-Photo/Strip/draw : {r : i64}. Photo/Thumbnails, i64, i64, i64, mut varray u8 r -> unit;
-Photo/Strip/draw thumbnails selected count width strip = {
-  height : i64 = Photo/Strip/height();
-  pitch : i64 = Photo/Strip/pitch();
-  Rgb/ensure (mut strip) ((width * height) * 3);
-  for (0i64 ..< ((width * height) * 3)) \k = {
-    set strip[k] = 24;
-  }
-  left : i64 = ((selected * pitch) + (pitch / 2)) - (width / 2);
-  first : i64 = if left < 0 { 0 } else { left / pitch };
-  end : i64 = (((left + width) / pitch) + 1);
-  last : i64 = if end < count { end } else { count };
-  for (first ..< last) \index = {
-    x : i64 = (index * pitch) - left;
-    switch thumbnails.places[index] {
-      Untried = Photo/Strip/placeholder (mut strip) width x (index == selected) 44;
-      Absent = Photo/Strip/placeholder (mut strip) width x (index == selected) 70;
-      Slot slot = {
-        w : i64 = thumbnails.slots[slot].width;
-        h : i64 = thumbnails.slots[slot].height;
-        left-edge : i64 = x + ((pitch - w) / 2);
-        top : i64 = (height - h) / 2;
-        if index == selected {
-          Photo/Strip/fill (mut strip) width (left-edge - 3) (top - 3) (w + 6) (h + 6) 230;
-        }
-        for (0i64 ..< h) \row = {
-          for (0i64 ..< w) \column = {
-            px : i64 = left-edge + column;
-            if (px >= 0) && (px < width) {
-              from : i64 = ((row * w) + column) * 3;
-              at : i64 = (((top + row) * width) + px) * 3;
-              set strip[at] = thumbnails.slots[slot].pixels[from];
-              set strip[at + 1] = thumbnails.slots[slot].pixels[from + 1];
-              set strip[at + 2] = thumbnails.slots[slot].pixels[from + 2];
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-// Draws the strip and shows it in the window.
-Photo/Strip/show : {r : i64}. Photo/Thumbnails, i64, i64, i64, mut varray u8 r -> unit ! IO;
-Photo/Strip/show thumbnails selected count width strip = {
-  Photo/Strip/draw thumbnails selected count width (mut strip);
-  height : i64 = Photo/Strip/height();
-  plat/present-strip strip[0 ..< ((width * height) * 3)] (cast! i32 width) (cast! i32 height);
-}
+// How many cells fit in a row of a window `width` points wide; at least one.
+Photo/Grid/columns : i64 -> i64;
+Photo/Grid/columns width = if (width / Photo/Grid/pitch-x()) > 1 { width / Photo/Grid/pitch-x() } else { 1 };
 
 // The photos to look through: the JPEGs in a directory, in order, or the one file named.
 Photo/List : type = data (
@@ -2085,8 +2178,8 @@ Photo/List/path list index = {
 // The photo is started when no event is waiting, and a view that takes a moment goes a row of units at a time, with the
 // events looked at in between. When nothing is wanted, thumbnails are loaded. The picture in the window is never the
 // one being rendered: there are two screens, `back` is the one that is not shown.
-browse : {s : i64}. Photo/List, Photo/View, mut Photo/Scratch, mut Photo/Thumbnails, mut varray u8 s -> ?(Failed Photo/Error | Ok) ! IO + Timer + Console;
-browse list view scratch thumbnails strip = {
+browse : Photo/List, Photo/View, mut Photo/Scratch, mut Photo/Thumbnails -> ?(Failed Photo/Error | Ok) ! IO + Timer + Console;
+browse list view scratch thumbnails = {
   #done : ?(Failed Photo/Error | Ok) -> ?(Failed Photo/Error | Ok);
   #done x = x;
 
@@ -2094,19 +2187,23 @@ browse list view scratch thumbnails strip = {
   Photo/Thumbnails/reset (mut thumbnails) count;
   mut screens : array (varray u8 73_400_320) 2 = array/repeat varray/empty();
   mut jobs : varray Photo/Job 1 = varray/empty();
-  mut on-screen : Photo/OnScreen = Photo/OnScreen (sticker = 0, width = 0, height = 0);
+  mut on-screen : Photo/OnScreen = Photo/OnScreen (sticker = 0, width = 0, height = 0, colors = Photo/Colors/make());
   plat/open-window 800 600 "phpto\u{0}";
-  Photo/Strip/show thumbnails 0 count 800 (mut strip);
+  Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = 0, count = count, width = 800, height = 600));
 
   mut event : array i32 4 = array/repeat 0;
+  // Which keys are down, by key code: 1 if the key went down and has not come up, which a window losing focus clears.
+  mut keys-held : array i64 8 = array/repeat 0;
   loop 0i64 view 800i64 600i64 0i64 true \index current width height back wanted = {
     got : i32 = plat/poll-event (mut event);
     if got == 0 {
-      if wanted {
+      // A photo is not started while an arrow key is down, since the key is about to move on to the next.
+      arrow-down : bool = ((keys-held[1] + keys-held[2]) + (keys-held[5] + keys-held[6])) > 0;
+      if wanted && (arrow-down == false) {
         Ok name = Photo/List/path list index else switch {
           Failed reason = #done (?/Failed reason);
         }
-        Ok shown = show-photo name current (mut scratch) (mut screens[back]) (mut jobs) (mut on-screen) width height else switch {
+        Ok shown = show-photo name current (mut scratch) (mut screens[back]) (mut jobs) (mut on-screen) thumbnails (Photo/Layout (selected = index, count = count, width = width, height = height)) else switch {
           Failed reason = #done (?/Failed reason);
         }
         // A photo shown at once is in the window now, so the other screen is the one to render into.
@@ -2114,44 +2211,62 @@ browse list view scratch thumbnails strip = {
       }
       if varray/len jobs > 0 {
         switch Photo/Job/step (mut scratch) (mut screens[back]) (mut jobs) {
-          Running = loop index current width height back false;
+          Running = loop index current width height back wanted;
           Finished picture = {
             Ok name = Photo/List/path list index else switch {
               Failed reason = #done (?/Failed reason);
             }
-            present-photo name.data[0 ..] current picture screens[back][0 ..] (mut on-screen) width height;
-            loop index current width height (1 - back) false;
+            present-photo name.data[0 ..] current picture screens[back][0 ..] (mut on-screen) thumbnails (Photo/Layout (selected = index, count = count, width = width, height = height));
+            loop index current width height (1 - back) wanted;
           }
         }
       }
-      // Nothing to do: load the thumbnail nearest the photo shown that is not loaded yet.
-      nearest : i64 = Photo/Thumbnails/nearest-untried thumbnails index count;
+      // Nothing to do: load a thumbnail that is not loaded yet, those in view first.
+      nearest : i64 = Photo/Thumbnails/next thumbnails (Photo/Layout (selected = index, count = count, width = width, height = height));
       if nearest >= 0 {
         Photo/Thumbnails/load list nearest (mut thumbnails) (mut scratch);
-        Photo/Strip/show thumbnails index count width (mut strip);
-        loop index current width height back false;
+        Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = index, count = count, width = width, height = height));
+        loop index current width height back wanted;
       }
       _ = libc/usleep 10_000;
-      loop index current width height back false;
+      loop index current width height back wanted;
     }
     kind : i32 = event[0];
     key : i32 = event[1];
     if kind == 5 {
       new-width : i64 = cast i64 event[2];
       new-height : i64 = cast i64 event[3];
-      Photo/Strip/show thumbnails index count new-width (mut strip);
-      // The platform no longer fits the picture to the window.
-      Photo/OnScreen/place on-screen new-width new-height;
+      // The picture is fitted to the window here, and the grid is laid out again.
+      Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = index, count = count, width = new-width, height = new-height));
       loop index current new-width new-height back wanted;
+    }
+    if kind == 2 {
+      set keys-held[cast i64 key] = 0;
+      loop index current width height back wanted;
+    }
+    if kind == 8 {
+      for (0i64 ..< 8) \k = {
+        set keys-held[k] = 0;
+      }
+      loop index current width height back wanted;
     }
     // Holding a key repeats it, which is wanted for moving along but not for space.
     repeating : bool = (kind == 1) && (event[2] == 1);
-    if (kind == 1) && (((key == 1)
+    if (kind == 1) && (((((key == 1)
       || (key == 2))
+      || (key == 5))
+      || (key == 6))
       || ((key == 4) && (repeating == false))) {
+      if key != 4 {
+        set keys-held[cast i64 key] = 1;
+      }
+      // Left and right go round; up and down go a row of the grid and stop at the first and last row.
+      columns : i64 = Photo/Grid/columns width;
       next : i64 = when {
         key == 1 = ((index + count) - 1) % count;
         key == 2 = (index + 1) % count;
+        key == 5 = if index < columns { index } else { index - columns };
+        key == 6 = Photo/Grid/down index columns count;
         else index;
       };
       next-view : Photo/View = if key == 4 { Photo/View/next current } else { current };
@@ -2159,9 +2274,10 @@ browse list view scratch thumbnails strip = {
       // photo, where the picture on the screen is better.
       if (next != index) && (next-view.source == Photo/Source/Whole) {
         Photo/Thumbnails/load list next (mut thumbnails) (mut scratch);
-        Photo/Thumbnails/show thumbnails next (mut on-screen) width height;
+        Photo/Thumbnails/show thumbnails next (mut on-screen) (Photo/Layout (selected = next, count = count, width = width, height = height));
+      } else {
+        Photo/Window/draw on-screen thumbnails (Photo/Layout (selected = next, count = count, width = width, height = height));
       }
-      Photo/Strip/show thumbnails next count width (mut strip);
       varray/clear (mut jobs);
       loop next next-view width height back true;
     }
