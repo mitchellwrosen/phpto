@@ -1,12 +1,121 @@
-parse-arg-spans : {n : i64, m : i64}. array u8 n, mut varray (start : i64, len : i64) m -> unit;
-parse-arg-spans {n} args out = {
-  loop 0 \start = {
-    if start < n {
-      Some len = u8s/find args[start ..] 0 else bug "a string has no zero byte";
-      varray/push! (mut out) (start, len);
-      loop (start + len + 1);
+main : unit -> i64 ! IO;
+main _ = {
+  #exit-failure : i64;
+  #exit-failure = 1;
+
+  #fail : Photo/Error -> i64;
+  #fail reason = {
+    Photo/Error/write reason;
+    1
+  }
+
+  args : Args = Args/initialize();
+
+  filename : {filename-len : i64}. array u8 filename-len = Args/positional args 0;
+  mode : {mode-len : i64}. array u8 mode-len = Args/positional args 1;
+
+  if filename-len == 0 {
+    err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | bench]\n";
+    #exit-failure;
+  }
+
+  Ok list = Photo/List/read filename else switch {
+    Failed reason = #fail reason;
+  }
+
+  mut scratch : Photo/Scratch = Photo/Scratch (jpeg-bytes = varray/empty(), planes = array/repeat varray/empty());
+  mut rgb : varray u8 73_400_320 = varray/empty();
+
+  // Only the window and the modes named for it use the photo's preview; the others test the decoders.
+  view : Photo/View = switch mode {
+    "ppm8" = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth);
+    "bench8" = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth);
+    "ppm4" = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Quarter);
+    "bench4" = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Quarter);
+    "ppm-preview" = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full);
+    "bench-preview" = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full);
+    "ppm-thumbnail" = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Eighth);
+    "bench-thumbnail" = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Eighth);
+    "" = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full);
+    else Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
+  };
+
+  mut started : varray u64 256 = varray/empty();
+  with Timer timer (mut started);
+  mut held : varray u8 4096 = varray/empty();
+  with Console console (mut held);
+  defer Console/flush();
+
+  switch mode {
+    "" = {
+      Ok = browse list view (mut scratch) (mut rgb) else switch {
+        Failed reason = #fail reason;
+      }
+    }
+    "thumbnails" = {
+      mut thumbnails : Photo/Thumbnails = Photo/Thumbnails (places = varray/empty(), slots = varray/empty());
+      mut thumbnail-rgb : varray u8 16_777_216 = varray/empty();
+      count : i64 = Photo/List/count list;
+      Photo/Thumbnails/reset (mut thumbnails) count;
+      loop 0i64 \index = {
+        if index < count {
+          Photo/Thumbnails/load list index (mut thumbnails) (mut scratch) (mut thumbnail-rgb);
+          Ok name = Photo/List/path list index else switch {
+            Failed reason = #fail reason;
+          }
+          Console/put name.data[0 ..];
+          switch thumbnails.places[index] {
+            Untried = Console/put " untried";
+            Absent = Console/put " none";
+            Slot slot = show " {thumbnails.slots[slot].width}x{thumbnails.slots[slot].height} sum {Photo/Thumbnail/sum thumbnails.slots[slot]}" console/put;
+          }
+          console/endln();
+          loop (index + 1);
+        }
+      }
+    }
+    else {
+      Ok photo-name = Photo/List/path list 0 else switch {
+        Failed reason = #fail reason;
+      }
+      Ok first = load-photo photo-name view (mut scratch) (mut rgb) else switch {
+        Failed reason = #fail reason;
+      }
+      switch mode {
+        "ppm" = write-ppm first.width first.height rgb[0 ..];
+        "ppm8" = write-ppm first.width first.height rgb[0 ..];
+        "ppm4" = write-ppm first.width first.height rgb[0 ..];
+        "ppm-preview" = write-ppm first.width first.height rgb[0 ..];
+        "ppm-thumbnail" = write-ppm first.width first.height rgb[0 ..];
+        "bench" = {
+          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
+          console/endln();
+        }
+        "bench8" = {
+          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
+          console/endln();
+        }
+        "bench4" = {
+          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
+          console/endln();
+        }
+        "bench-preview" = {
+          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
+          console/endln();
+        }
+        "bench-thumbnail" = {
+          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
+          console/endln();
+        }
+        else {
+          err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | bench]\n";
+          #exit-failure;
+        }
+      }
     }
   }
+
+  0
 }
 
 Jpeg/Header : type = data (
@@ -17,14 +126,18 @@ Jpeg/Header : type = data (
   quant-tables : array (array u8 64) 4,
   dc-tables : array Jpeg/Dc-table 2,
   ac-tables : array Jpeg/Ac-table 2,
-  scan-components : array Jpeg/ScanComponent 3,
   scan-start : i64,
 );
 
 Jpeg/Component : type = data (
   id : u8,
-  sampling : u8,
-  quant-table : u8,
+  // How many blocks across and down it has in each unit.
+  horizontal : i64,
+  vertical : i64,
+  // The tables it uses: one of 4 quantization tables, and one of 2 Huffman tables each for DC and AC.
+  quant-table : i64,
+  dc-table : i64,
+  ac-table : i64,
 );
 
 Jpeg/Huffman : type = data (
@@ -52,71 +165,112 @@ Jpeg/Ac-table : type = data (
   skip : array u16 4096,
 );
 
-Jpeg/ScanComponent : type = data (
-  component-id : u8,
-  dc-table-id : u8,
-  ac-table-id : u8,
+// The Multi-Picture index is a TIFF-style table in an APP2 segment, which lists the images in the file. Numbers in it are
+// in the byte order named by its first two bytes, and offsets in it count from its first byte.
+Jpeg/Mpf : type = data (
+  // Where its first byte is.
+  at : i64,
+  big-endian : bool,
 );
 
-// The Multi-Picture index is an APP2 segment that starts with "MPF" and a zero, and holds a TIFF-style table. Its image
-// entries are 16 bytes each (attributes, size, offset from the start of the TIFF header, two more numbers), and the
-// first entry is the photo itself.
-Jpeg/Mpf/u16 : {n : i64}. array u8 n, i64, bool -> i64;
-Jpeg/Mpf/u16 bytes at big-endian = if big-endian { cast i64 (u16/from-be-bytes bytes[at for 2]) } else { cast i64 (u16/from-le-bytes bytes[at for 2]) }
+Jpeg/Mpf/u16 : {n : i64}. array u8 n, Jpeg/Mpf, i64 -> i64;
+Jpeg/Mpf/u16 bytes mpf offset = {
+  number : array u8 2 = bytes[(mpf.at + offset) for 2];
+  cast i64 (if mpf.big-endian { u16/from-be-bytes number } else { u16/from-le-bytes number })
+}
 
-Jpeg/Mpf/u32 : {n : i64}. array u8 n, i64, bool -> i64;
-Jpeg/Mpf/u32 bytes at big-endian = if big-endian { cast i64 (u32/swap-bytes (u32/from-le-bytes bytes[at for 4])) } else { cast i64 (u32/from-le-bytes bytes[at for 4]) }
+Jpeg/Mpf/u32 : {n : i64}. array u8 n, Jpeg/Mpf, i64 -> i64;
+Jpeg/Mpf/u32 bytes mpf offset = {
+  number : u32 = u32/from-le-bytes bytes[(mpf.at + offset) for 4];
+  cast i64 (if mpf.big-endian { u32/swap-bytes number } else { number })
+}
 
-// Where the file's second image starts in `bytes` and how many bytes it has, if the file lists one. Cameras keep a preview
-// there.
-Jpeg/Mpf/second-image : {n : i64}. array u8 n -> ?(None | Ok (start : i64, size : i64));
-Jpeg/Mpf/second-image {n} bytes = {
-  #done : ?(None | Ok (start : i64, size : i64)) -> ?(None | Ok (start : i64, size : i64));
+// Whether the `count` bytes at `offset` in the index go past the end of `bytes`.
+Jpeg/Mpf/past-end : {n : i64}. array u8 n, Jpeg/Mpf, i64, i64 -> bool;
+Jpeg/Mpf/past-end {n} _ mpf offset count = (mpf.at + offset + count) > n;
+
+// The index in the headers of the JPEG `bytes`, if it has one.
+Jpeg/Mpf/find : {n : i64}. array u8 n -> ?(None | Ok Jpeg/Mpf);
+Jpeg/Mpf/find {n} bytes = {
+  #done : ?(None | Ok Jpeg/Mpf) -> ?(None | Ok Jpeg/Mpf);
   #done x = x;
 
-  loop 2i64 \segment-pos = {
-    if (segment-pos + 4) > n {
+  loop 2i64 \pos = {
+    if ((pos + 4) > n)
+      || (bytes[pos] != 0xFF)
+      || (bytes[pos + 1] == 0xDA) {
       #done ?/None;
     }
-    // A marker, and not the start of the scan: the headers are over there.
-    if (bytes[segment-pos] != 0xFF) || (bytes[segment-pos + 1] == 0xDA) {
-      #done ?/None;
+    length : i64 = cast i64 (u16/from-be-bytes bytes[(pos + 2) for 2]);
+    next-pos : i64 = pos + 2 + length;
+    contents : i64 = pos + 4;
+    if (bytes[pos + 1] == 0xE2)
+      && (length >= 14)
+      && (next-pos <= n)
+      && (u32/from-le-bytes bytes[contents for 4] == 0x0046504D) {
+      at : i64 = contents + 4;
+      #done (?/Ok (Jpeg/Mpf (at, big-endian = bytes[at] == 0b01001101)));
     }
-    length : i64 = cast i64 (u16/from-be-bytes bytes[(segment-pos + 2) for 2]);
-    next-segment-pos : i64 = segment-pos + 2 + length;
-    if (bytes[segment-pos + 1] == 0xE2)
-      && (length >= 16)
-      && (next-segment-pos <= n)
-      && (u32/from-le-bytes bytes[(segment-pos + 4) for 4] == 0x0046504D) {
-      // The offsets in the table count from here, the byte order mark.
-      tiff : i64 = segment-pos + 8;
-      big-endian : bool = bytes[tiff] == 0x4D;
-      table : i64 = tiff + Jpeg/Mpf/u32 bytes (tiff + 4) big-endian;
-      entries : i64 = Jpeg/Mpf/u16 bytes table big-endian;
-      if (table
-        + 2
-        + (entries * 12)) > n {
-        #done ?/None;
-      }
-      loop 0i64 \k = {
-        if k < entries {
-          field : i64 = table
-            + 2
-            + (k * 12);
-          // The list of images, as bytes: 16 for each.
-          if (Jpeg/Mpf/u16 bytes field big-endian == 0xB002) && (Jpeg/Mpf/u32 bytes (field + 4) big-endian >= 32) {
-            list : i64 = tiff + Jpeg/Mpf/u32 bytes (field + 8) big-endian;
-            if (list + 32) > n {
-              #done ?/None;
-            }
-            #done (?/Ok (start = tiff + Jpeg/Mpf/u32 bytes (list + 24) big-endian, size = Jpeg/Mpf/u32 bytes (list + 20) big-endian));
-          }
-          loop (k + 1);
-        }
-      }
-    }
-    loop next-segment-pos;
+    loop next-pos;
   }
+}
+
+// Where the list of images is in the index, and how many bytes it has, if the index has one. The list is one of the
+// fields of the index's table, which are 12 bytes each: a tag, a type, a count and a value.
+Jpeg/Mpf/image-list : {n : i64}. array u8 n, Jpeg/Mpf -> ?(None | Ok (offset : i64, count : i64));
+Jpeg/Mpf/image-list {n} bytes mpf = {
+  #done : ?(None | Ok (offset : i64, count : i64)) -> ?(None | Ok (offset : i64, count : i64));
+  #done x = x;
+
+  // The TIFF header is a byte order, 42, and the offset of the table, which begins with its number of fields.
+  table : i64 = Jpeg/Mpf/u32 bytes mpf 4;
+  end : i64 = table
+    + 2
+    + (Jpeg/Mpf/u16 bytes mpf table * 12);
+  if Jpeg/Mpf/past-end bytes mpf table (end - table) {
+    #done ?/None;
+  }
+  loop (table + 2) \at = {
+    if (at + 12) <= end {
+      if Jpeg/Mpf/u16 bytes mpf at == 0xB002 {
+        offset : i64 = Jpeg/Mpf/u32 bytes mpf (at + 8);
+        count : i64 = Jpeg/Mpf/u32 bytes mpf (at + 4);
+        if Jpeg/Mpf/past-end bytes mpf offset count {
+          #done ?/None;
+        }
+        #done (?/Ok (offset, count));
+      }
+      loop (at + 12);
+    }
+  }
+  ?/None
+}
+
+// Where the preview in the file starts and how many bytes it has, if the index lists one. A camera marks its preview as a
+// large thumbnail.
+Jpeg/Mpf/preview : {n : i64}. array u8 n -> ?(None | Ok (offset : i64, count : i64));
+Jpeg/Mpf/preview {n} bytes = {
+  #done : ?(None | Ok (offset : i64, count : i64)) -> ?(None | Ok (offset : i64, count : i64));
+  #done x = x;
+
+  Ok mpf = Jpeg/Mpf/find bytes else #done ?/None;
+  Ok list = Jpeg/Mpf/image-list bytes mpf else #done ?/None;
+
+  end : i64 = list.offset + list.count;
+  loop list.offset \at = {
+    if (at + 16) <= end {
+      // The top 5 bits are flags. The low 27 are what the image is and how it is stored: 0x010001 and 0x010002 are
+      // large thumbnails, as big as VGA and as big as full HD, and 0 in bits 24 to 26 is JPEG.
+      kind : i64 = Jpeg/Mpf/u32 bytes mpf at & 0b00000111_11111111_11111111_11111111;
+      if (kind == 0b00000000_00000001_00000000_00000001) || (kind == 0b00000000_00000001_00000000_00000010) {
+        offset : i64 = mpf.at + Jpeg/Mpf/u32 bytes mpf (at + 8);
+        count : i64 = Jpeg/Mpf/u32 bytes mpf (at + 4);
+        #done (?/Ok (offset, count));
+      }
+      loop (at + 16);
+    }
+  }
+  ?/None
 }
 
 Jpeg/Header/parse : {n : i64}. array u8 n -> ?(Bad | Unsupported | Ok Jpeg/Header);
@@ -127,19 +281,16 @@ Jpeg/Header/parse {n} bytes = {
   #unsupported : ?(Bad | Unsupported | Ok Jpeg/Header);
   #unsupported = ?/Unsupported;
 
-  if n < 2 {
-    #bad;
-  }
-
-  // Start of image
-  if (bytes[0] != 0xFF) || (bytes[1] != 0xD8) {
+  if (n < 2)
+    || (bytes[0] != 0xFF)
+    || (bytes[1] != 0xD8) {
     #bad;
   }
 
   mut precision : u8 = 0;
   mut height : u16 = 0;
   mut width : u16 = 0;
-  mut components : array Jpeg/Component 3 = array/repeat (Jpeg/Component (id = 0, sampling = 0, quant-table = 0));
+  mut components : array Jpeg/Component 3 = array/repeat (Jpeg/Component (id = 0, horizontal = 0, vertical = 0, quant-table = 0, dc-table = 0, ac-table = 0));
   mut quant-tables : array (array u8 64) 4 = array/repeat (array/repeat 0);
   mut dc-tables : array Jpeg/Dc-table 2 = array/repeat (Jpeg/Dc-table (huffman = Jpeg/Huffman (counts = array/repeat 0, symbols = array/repeat 0, lookup = array/repeat 0), fast = array/repeat 0));
   mut ac-tables : array Jpeg/Ac-table 2 = array/repeat (Jpeg/Ac-table (huffman = Jpeg/Huffman (counts = array/repeat 0, symbols = array/repeat 0, lookup = array/repeat 0), fast = array/repeat 0, skip = array/repeat 0));
@@ -170,31 +321,29 @@ Jpeg/Header/parse {n} bytes = {
         if num-scan-components != 3 {
           #unsupported;
         }
-        mut scan-components : array Jpeg/ScanComponent 3 = array/repeat (Jpeg/ScanComponent (component-id = 0, dc-table-id = 0, ac-table-id = 0));
         along (0 ..< num-scan-components) \i = {
           k : i64 = (segment-pos + 5) + (i * 2);
-          component-id : u8 = bytes[k];
-          if component-id != components[i].id {
+          if bytes[k] != components[i].id {
             #bad;
           }
-          dc-table-id : u8 = bytes[k + 1] >> 4;
-          if dc-table-id >= 2 {
+          dc-table : i64 = cast i64 (bytes[k + 1] >> 4);
+          if dc-table >= 2 {
             #bad;
           }
-          ac-table-id : u8 = bytes[k + 1] & 0xF;
-          if ac-table-id >= 2 {
+          ac-table : i64 = cast i64 (bytes[k + 1] & 0b00001111);
+          if ac-table >= 2 {
             #bad;
           }
-          quant-table-id : u8 = components[i].quant-table;
-          if (quant-table-id >= 4)
-            || (u8s/find quant-tables[cast i64 quant-table-id] 0 != ?/None)
-            || u8s/all-zero? dc-tables[cast i64 dc-table-id].huffman.counts
-            || u8s/all-zero? ac-tables[cast i64 ac-table-id].huffman.counts {
+          if (components[i].quant-table >= 4)
+            || (u8s/find quant-tables[components[i].quant-table] 0 != ?/None)
+            || u8s/all-zero? dc-tables[dc-table].huffman.counts
+            || u8s/all-zero? ac-tables[ac-table].huffman.counts {
             #bad;
           }
-          set scan-components[i] = Jpeg/ScanComponent (component-id, dc-table-id, ac-table-id);
+          set components[i].dc-table = dc-table;
+          set components[i].ac-table = ac-table;
         }
-        ?/Ok (Jpeg/Header (precision, height, width, components, quant-tables, dc-tables, ac-tables, scan-components, scan-start = next-segment-pos))
+        ?/Ok (Jpeg/Header (precision, height, width, components, quant-tables, dc-tables, ac-tables, scan-start = next-segment-pos))
       }
 
       // Start of frame (baseline DCT)
@@ -214,7 +363,7 @@ Jpeg/Header/parse {n} bytes = {
         }
         for (0 ..< cast i64 num-components) \c = {
           k : i64 = (segment-pos + 10) + (3 * c);
-          set components[c] = Jpeg/Component (id = bytes[k], sampling = bytes[k + 1], quant-table = bytes[k + 2]);
+          set components[c] = Jpeg/Component (id = bytes[k], horizontal = cast i64 (bytes[k + 1] >> 4), vertical = cast i64 (bytes[k + 1] & 0b00001111), quant-table = cast i64 bytes[k + 2], dc-table = 0, ac-table = 0);
         }
         loop next-segment-pos;
       }
@@ -231,7 +380,7 @@ Jpeg/Header/parse {n} bytes = {
             if table-class >= 2 {
               #bad;
             }
-            table-id : u8 = table-header & 0xF;
+            table-id : u8 = table-header & 0b00001111;
             if table-id >= 2 {
               if table-id >= 4 {
                 #bad;
@@ -278,7 +427,7 @@ Jpeg/Header/parse {n} bytes = {
             if table-precision != 0 {
               #unsupported;
             }
-            table-id : u8 = table-header & 0xF;
+            table-id : u8 = table-header & 0b00001111;
             if table-id >= 4 {
               #bad;
             }
@@ -313,7 +462,7 @@ Jpeg/Bits : type = data (
 Jpeg/Bits/read-signed : mut Jpeg/Bits, u8 -> i64;
 Jpeg/Bits/read-signed reader size = {
   // A valid file's size is at most 15; saying so lets the compiler drop the guards on the shifts below.
-  count : u8 = size & 0xF;
+  count : u8 = size & 0b00001111;
   if count == 0 {
     0
   } else {
@@ -370,7 +519,7 @@ Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natur
   }
   dc : u16 = dc-table.fast[Jpeg/Bits/peek reader 12];
   if dc != 0 {
-    Jpeg/Bits/skip (mut reader) (cast% u8 (dc & 0xF));
+    Jpeg/Bits/skip (mut reader) (cast% u8 (dc & 0b00001111));
     set dc-prediction = dc-prediction + (cast i64 (dc >> 4) - 2048);
   } else {
     dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table.huffman;
@@ -393,7 +542,7 @@ Jpeg/decode-block bytes reader dc-table ac-table quant-table dc-prediction natur
     fast : u32 = ac-table.fast[Jpeg/Bits/peek reader 9];
     if fast != 0 {
       Jpeg/Bits/skip (mut reader) (cast% u8 fast);
-      run : i64 = cast i64 ((fast >> 8) & 0xFF);
+      run : i64 = cast i64 ((fast >> 8) & 0b11111111);
       value : i64 = cast i64 (fast >> 16) - 256;
       if value == 0 {
         if run == 0 {
@@ -462,11 +611,11 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
     if (k >= 5) && (k < 48) {
       skipping : u16 = ac-table.skip[Jpeg/Bits/peek reader 12];
       if skipping != 0 {
-        Jpeg/Bits/skip (mut reader) (cast% u8 (skipping & 0xF));
-        if (skipping & 0x400) != 0 {
+        Jpeg/Bits/skip (mut reader) (cast% u8 (skipping & 0b00001111));
+        if (skipping & 0b00000100_00000000) != 0 {
           #done;
         }
-        loop (k + cast i64 ((skipping >> 4) & 0x3F));
+        loop (k + cast i64 ((skipping >> 4) & 0b00111111));
       }
     }
     // Code and extra bits all in the next 9 bits: one lookup gives the run and the value. A value of 0 is the end of
@@ -474,7 +623,7 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
     fast : u32 = ac-table.fast[Jpeg/Bits/peek reader 9];
     if fast != 0 {
       Jpeg/Bits/skip (mut reader) (cast% u8 fast);
-      run : i64 = cast i64 ((fast >> 8) & 0xFF);
+      run : i64 = cast i64 ((fast >> 8) & 0b11111111);
       value : i64 = cast i64 (fast >> 16) - 256;
       if value == 0 {
         if run == 0 {
@@ -511,7 +660,7 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
         value : i64 = Jpeg/Bits/read-signed (mut reader) symbol;
         set natural[zigzag[position]] = cast! f32 (value * cast i64 quant-table[position]);
       } else {
-        Jpeg/Bits/skip (mut reader) (symbol & 0xF);
+        Jpeg/Bits/skip (mut reader) (symbol & 0b00001111);
       }
       loop (position + 1);
     }
@@ -524,7 +673,7 @@ Jpeg/idct coefficients row-mask pixels = {
   // The rows below the last non-zero one are all zeros.
   rows-used : i64 = cast i64 (8 - u8/leading-zeros row-mask);
   for (0i64 ..< 8) \v = {
-    if ((row-mask >> cast! u8 v) & 1) != 0 {
+    if ((row-mask >> cast! u8 v) & 0b00000001) != 0 {
       mut out : array f32 8 = array/repeat 0.0;
       for (0i64 ..< 8) \u = {
         set out = f32s/scale-add! idct-weights-t[(u * 8) for 8] coefficients[(v * 8) + u] out;
@@ -556,8 +705,8 @@ Jpeg/max-horizontal : Jpeg/Header -> i64;
 Jpeg/max-horizontal jpeg = {
   mut largest : i64 = 1;
   for jpeg.components \component = {
-    if cast i64 (component.sampling >> 4) > largest {
-      set largest = cast i64 (component.sampling >> 4);
+    if component.horizontal > largest {
+      set largest = component.horizontal;
     }
   }
   largest
@@ -567,8 +716,8 @@ Jpeg/max-vertical : Jpeg/Header -> i64;
 Jpeg/max-vertical jpeg = {
   mut largest : i64 = 1;
   for jpeg.components \component = {
-    if cast i64 (component.sampling & 0xF) > largest {
-      set largest = cast i64 (component.sampling & 0xF);
+    if component.vertical > largest {
+      set largest = component.vertical;
     }
   }
   largest
@@ -599,25 +748,19 @@ Jpeg/decode-unit-row jpeg bytes reader dc-predictions planes = {
   for (0i64 ..< units-across) \unit-column = {
     for (0i64 ..< 3) \c = {
       component : Jpeg/Component = jpeg.components[c];
-      scan-component : Jpeg/ScanComponent = jpeg.scan-components[c];
-      horizontal : i64 = cast i64 (component.sampling >> 4);
-      vertical : i64 = cast i64 (component.sampling & 0xF);
-      plane-width : i64 = units-across * horizontal * 8;
-      dc-table-id : i64 = cast i64 scan-component.dc-table-id;
-      ac-table-id : i64 = cast i64 scan-component.ac-table-id;
-      quant-table-id : i64 = cast i64 component.quant-table;
-      for (0i64 ..< vertical) \block-row = {
-        for (0i64 ..< horizontal) \block-column = {
+      plane-width : i64 = units-across * component.horizontal * 8;
+      for (0i64 ..< component.vertical) \block-row = {
+        for (0i64 ..< component.horizontal) \block-column = {
           // A bit for each row of `natural` that has a coefficient; the first row always has the DC.
           mut row-mask : u8 = 1;
-          Jpeg/decode-block bytes (mut reader) jpeg.dc-tables[dc-table-id] jpeg.ac-tables[ac-table-id] jpeg.quant-tables[quant-table-id] (mut dc-predictions[c]) (mut natural) (mut row-mask);
+          Jpeg/decode-block bytes (mut reader) jpeg.dc-tables[component.dc-table] jpeg.ac-tables[component.ac-table] jpeg.quant-tables[component.quant-table] (mut dc-predictions[c]) (mut natural) (mut row-mask);
           Jpeg/idct natural row-mask (mut block);
           for (0i64 ..< 8) \v = {
-            if ((row-mask >> cast! u8 v) & 1) != 0 {
+            if ((row-mask >> cast! u8 v) & 0b00000001) != 0 {
               set natural[(v * 8) for 8] = array/repeat 0.0;
             }
           }
-          left : i64 = ((unit-column * horizontal) + block-column) * 8;
+          left : i64 = ((unit-column * component.horizontal) + block-column) * 8;
           top : i64 = block-row * 8;
           mut at : i64 = (top * plane-width) + left;
           for (0i64 ..< 8) \row = {
@@ -672,7 +815,7 @@ Jpeg/decode-block-eighth bytes reader dc-table ac-table dc-prediction = {
   }
   dc : u16 = dc-table.fast[Jpeg/Bits/peek reader 12];
   if dc != 0 {
-    Jpeg/Bits/skip (mut reader) (cast% u8 (dc & 0xF));
+    Jpeg/Bits/skip (mut reader) (cast% u8 (dc & 0b00001111));
     set dc-prediction = dc-prediction + (cast i64 (dc >> 4) - 2048);
   } else {
     dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table.huffman;
@@ -693,17 +836,17 @@ Jpeg/decode-block-eighth bytes reader dc-table ac-table dc-prediction = {
     if k < 48 {
       skipping : u16 = ac-table.skip[Jpeg/Bits/peek reader 12];
       if skipping != 0 {
-        Jpeg/Bits/skip (mut reader) (cast% u8 (skipping & 0xF));
-        if (skipping & 0x400) != 0 {
+        Jpeg/Bits/skip (mut reader) (cast% u8 (skipping & 0b00001111));
+        if (skipping & 0b00000100_00000000) != 0 {
           #done;
         }
-        loop (k + cast i64 ((skipping >> 4) & 0x3F));
+        loop (k + cast i64 ((skipping >> 4) & 0b00111111));
       }
     }
     fast : u32 = ac-table.fast[Jpeg/Bits/peek reader 9];
     if fast != 0 {
       Jpeg/Bits/skip (mut reader) (cast% u8 fast);
-      run : i64 = cast i64 ((fast >> 8) & 0xFF);
+      run : i64 = cast i64 ((fast >> 8) & 0b11111111);
       if (cast i64 (fast >> 16) - 256) == 0 {
         if run == 0 {
           #done;
@@ -725,7 +868,7 @@ Jpeg/decode-block-eighth bytes reader dc-table ac-table dc-prediction = {
     if symbol == 0xF0 {
       loop (k + 16);
     }
-    Jpeg/Bits/skip (mut reader) (symbol & 0xF);
+    Jpeg/Bits/skip (mut reader) (symbol & 0b00001111);
     loop (k + cast i64 (symbol >> 4) + 1);
   }
 }
@@ -755,19 +898,14 @@ Jpeg/decode-eighth {m} jpeg colors bytes planes rgb = {
     for (0i64 ..< units-across) \unit-column = {
       for (0i64 ..< 3) \c = {
         component : Jpeg/Component = jpeg.components[c];
-        scan-component : Jpeg/ScanComponent = jpeg.scan-components[c];
-        horizontal : i64 = cast i64 (component.sampling >> 4);
-        vertical : i64 = cast i64 (component.sampling & 0xF);
-        dc-table-id : i64 = cast i64 scan-component.dc-table-id;
-        ac-table-id : i64 = cast i64 scan-component.ac-table-id;
-        dc-quant : i64 = cast i64 jpeg.quant-tables[cast i64 component.quant-table][0];
-        plane-width : i64 = units-across * horizontal;
-        for (0i64 ..< vertical) \v = {
-          for (0i64 ..< horizontal) \h = {
-            Jpeg/decode-block-eighth bytes (mut reader) jpeg.dc-tables[dc-table-id] jpeg.ac-tables[ac-table-id] (mut dc-predictions[c]);
+        dc-quant : i64 = cast i64 jpeg.quant-tables[component.quant-table][0];
+        plane-width : i64 = units-across * component.horizontal;
+        for (0i64 ..< component.vertical) \v = {
+          for (0i64 ..< component.horizontal) \h = {
+            Jpeg/decode-block-eighth bytes (mut reader) jpeg.dc-tables[component.dc-table] jpeg.ac-tables[component.ac-table] (mut dc-predictions[c]);
             // The average, rounded to the nearest and kept in 0 to 255; the same as `Jpeg/clamp-byte` of the float.
             sample : i64 = (((dc-predictions[c] * dc-quant) + 4) >> 3) + 128;
-            set planes[c][(((unit-row * vertical) + v) * plane-width) + ((unit-column * horizontal) + h)] = when {
+            set planes[c][(((unit-row * component.vertical) + v) * plane-width) + ((unit-column * component.horizontal) + h)] = when {
               sample < 0 = 0;
               sample > 255 = 255;
               else cast% u8 sample;
@@ -811,23 +949,17 @@ Jpeg/decode-quarter {m} jpeg colors bytes planes rgb = {
     for (0i64 ..< units-across) \unit-column = {
       for (0i64 ..< 3) \c = {
         component : Jpeg/Component = jpeg.components[c];
-        scan-component : Jpeg/ScanComponent = jpeg.scan-components[c];
-        horizontal : i64 = cast i64 (component.sampling >> 4);
-        vertical : i64 = cast i64 (component.sampling & 0xF);
-        dc-table-id : i64 = cast i64 scan-component.dc-table-id;
-        ac-table-id : i64 = cast i64 scan-component.ac-table-id;
-        quant-table-id : i64 = cast i64 component.quant-table;
-        plane-width : i64 = units-across * horizontal * 2;
-        for (0i64 ..< vertical) \block-row = {
-          for (0i64 ..< horizontal) \block-column = {
+        plane-width : i64 = units-across * component.horizontal * 2;
+        for (0i64 ..< component.vertical) \block-row = {
+          for (0i64 ..< component.horizontal) \block-column = {
             set natural[1] = 0.0;
             set natural[8] = 0.0;
             set natural[9] = 0.0;
-            Jpeg/decode-block-quarter bytes (mut reader) jpeg.dc-tables[dc-table-id] jpeg.ac-tables[ac-table-id] jpeg.quant-tables[quant-table-id] (mut dc-predictions[c]) (mut natural);
+            Jpeg/decode-block-quarter bytes (mut reader) jpeg.dc-tables[component.dc-table] jpeg.ac-tables[component.ac-table] jpeg.quant-tables[component.quant-table] (mut dc-predictions[c]) (mut natural);
             for (0i64 ..< 2) \y = {
               for (0i64 ..< 2) \x = {
-                row : i64 = (((unit-row * vertical) + block-row) * 2) + y;
-                column : i64 = (((unit-column * horizontal) + block-column) * 2) + x;
+                row : i64 = (((unit-row * component.vertical) + block-row) * 2) + y;
+                column : i64 = (((unit-column * component.horizontal) + block-column) * 2) + x;
                 // The block's lowest horizontal and vertical frequencies, added or taken away.
                 horizontal-sign : f32 = if x == 0 { 1.0 } else { -1.0 };
                 vertical-sign : f32 = if y == 0 { 1.0 } else { -1.0 };
@@ -895,8 +1027,8 @@ Jpeg/colors jpeg scale = {
   mut verticals : array i64 3 = array/repeat 0;
   mut plane-widths : array i64 3 = array/repeat 0;
   for (0i64 ..< 3) \c = {
-    set horizontals[c] = cast i64 (jpeg.components[c].sampling >> 4);
-    set verticals[c] = cast i64 (jpeg.components[c].sampling & 0xF);
+    set horizontals[c] = jpeg.components[c].horizontal;
+    set verticals[c] = jpeg.components[c].vertical;
     set plane-widths[c] = (units-across * horizontals[c]) * scale;
   }
 
@@ -1022,8 +1154,8 @@ Jpeg/Huffman/symbol-step : Jpeg/Ac-table, i64 -> u16;
 Jpeg/Huffman/symbol-step table window = {
   entry : u16 = table.huffman.lookup[window >> 3];
   length : u16 = entry >> 8;
-  symbol : u16 = entry & 0xFF;
-  size : u16 = symbol & 0xF;
+  symbol : u16 = entry & 0b11111111;
+  size : u16 = symbol & 0b00001111;
   if (entry != 0)
     && ((size != 0)
       || (symbol == 0x00)
@@ -1066,14 +1198,14 @@ Jpeg/Huffman/build-skip table = {
   for (0i64 ..< 4096) \i = {
     first : u16 = Jpeg/Huffman/symbol-step table i;
     if first != 0 {
-      first-bits : u16 = first & 0xF;
+      first-bits : u16 = first & 0b00001111;
       mut entry : u16 = first;
       // A second symbol only counts if all of it is inside the 12 bits.
-      if (first & 0x400) == 0 {
-        second : u16 = Jpeg/Huffman/symbol-step table ((i << cast% u8 first-bits) & 0xFFF);
-        second-bits : u16 = second & 0xF;
+      if (first & 0b00000100_00000000) == 0 {
+        second : u16 = Jpeg/Huffman/symbol-step table ((i << cast% u8 first-bits) & 0b00001111_11111111);
+        second-bits : u16 = second & 0b00001111;
         if (second != 0) && ((first-bits + second-bits) <= 12) {
-          set entry = (first-bits + second-bits) | (((first & 0x3F0) + (second & 0x3F0)) | (second & 0x400));
+          set entry = (first-bits + second-bits) | (((first & 0b00000011_11110000) + (second & 0b00000011_11110000)) | (second & 0b00000100_00000000));
         }
       }
       set table.skip[i] = entry;
@@ -1087,7 +1219,7 @@ Jpeg/Huffman/build-fast table = {
     entry : u16 = table.huffman.lookup[i];
     length : u8 = cast% u8 (entry >> 8);
     symbol : u8 = cast% u8 entry;
-    size : u8 = symbol & 0xF;
+    size : u8 = symbol & 0b00001111;
     // A coefficient, the end of the block (00) or 16 zeros (F0).
     if (entry != 0)
       && ((size != 0)
@@ -1234,28 +1366,28 @@ has-suffix-ignoring-case word suffix = {
 is-jpeg-name : {n : i64}. array u8 n -> bool;
 is-jpeg-name name = has-suffix-ignoring-case name ".jpg" || has-suffix-ignoring-case name ".jpeg";
 
-name-before : {n : i64}. array u8 n, (start : i64, len : i64), (start : i64, len : i64) -> bool;
+name-before : {n : i64}. array u8 n, (offset : i64, count : i64), (offset : i64, count : i64) -> bool;
 name-before names a b = {
   #done : bool -> bool;
   #done before = before;
 
-  along (0 ..< if a.len < b.len { a.len } else { b.len }) \i = {
-    if names[a.start + i] != names[b.start + i] {
-      #done (names[a.start + i] < names[b.start + i]);
+  along (0 ..< if a.count < b.count { a.count } else { b.count }) \i = {
+    if names[a.offset + i] != names[b.offset + i] {
+      #done (names[a.offset + i] < names[b.offset + i]);
     }
-  } else a.len < b.len
+  } else a.count < b.count
 }
 
 // Moves the photo at `root` down until neither of its two children (at 2 * root + 1 and 2 * root + 2, among the first
 // `end`) comes after it.
-sift-down : {n : i64, m : i64}. array u8 n, mut varray (start : i64, len : i64) m, i64, i64 -> unit;
+sift-down : {n : i64, m : i64}. array u8 n, mut varray (offset : i64, count : i64) m, i64, i64 -> unit;
 sift-down names photos root end = {
   loop root \parent = {
     left : i64 = (2 * parent) + 1;
     if left < end {
       child : i64 = if ((left + 1) < end) && name-before names photos[left] photos[left + 1] { left + 1 } else { left };
       if name-before names photos[parent] photos[child] {
-        moved : (start : i64, len : i64) = photos[parent];
+        moved : (offset : i64, count : i64) = photos[parent];
         set photos[parent] = photos[child];
         set photos[child] = moved;
         loop child;
@@ -1265,7 +1397,7 @@ sift-down names photos root end = {
 }
 
 // Heapsort, by name.
-sort-photos : {n : i64, m : i64}. array u8 n, mut varray (start : i64, len : i64) m -> unit;
+sort-photos : {n : i64, m : i64}. array u8 n, mut varray (offset : i64, count : i64) m -> unit;
 sort-photos names photos = {
   count : i64 = varray/len photos;
   for (0 ..< (count / 2)) \k = {
@@ -1275,7 +1407,7 @@ sort-photos names photos = {
   }
   for (1 ..< count) \k = {
     last : i64 = count - k;
-    largest : (start : i64, len : i64) = photos[0];
+    largest : (offset : i64, count : i64) = photos[0];
     set photos[0] = photos[last];
     set photos[last] = largest;
     sift-down names (mut photos) 0 last;
@@ -1343,10 +1475,9 @@ Photo/Error/write reason = {
   }
 }
 
-// Memory that loading a photo uses, kept between photos.
+// Scratch buffers for decoding JPEGs.
 Photo/Scratch : type = data (
-  // The bytes of the file being read, or of the preview in it.
-  image-buf : varray u8 16_777_216,
+  jpeg-bytes : varray u8 16_777_216,
   // One row of units of each plane: up to 8192 samples wide (what `Jpeg/colors` accepts), 16 rows tall.
   planes : array (varray u8 2_097_152) 3,
 );
@@ -1359,9 +1490,14 @@ Photo/Picture : type = data (
   decode-ns : u64,
 );
 
-// `Preview` is the second JPEG in the file, which not every photo has.
-Photo/Quality : type {
+// Which JPEG to render: the photo, or the preview, the second JPEG in the file, which not every photo has.
+Photo/Source : type {
+  | Whole
   | Preview
+}
+
+// How large to render it: 1/8, 1/4 or all of the JPEG's size.
+Photo/Quality : type {
   | Eighth
   | Quarter
   | Full
@@ -1371,21 +1507,29 @@ Photo/Quality : type {
 Photo/Quality/shrink : Photo/Quality -> i64;
 Photo/Quality/shrink quality = {
   switch quality {
-    Preview = 1;
     Eighth = 8;
     Quarter = 4;
     Full = 1;
   }
 }
 
-// What space goes to.
-Photo/Quality/next : Photo/Quality -> Photo/Quality;
-Photo/Quality/next quality = {
-  switch quality {
-    Preview = Photo/Quality/Quarter;
-    Eighth = Photo/Quality/Quarter;
-    Quarter = Photo/Quality/Full;
-    Full = Photo/Quality/Preview;
+// A photo as it is rendered.
+Photo/View : type = data (
+  source : Photo/Source,
+  quality : Photo/Quality,
+);
+
+// What space goes to: the preview and the whole photo, both at full size. A photo with no preview shows at 1/8 instead,
+// and goes to its full size.
+Photo/View/next : Photo/View -> Photo/View;
+Photo/View/next view = {
+  switch view.source {
+    Preview = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
+    Whole = switch view.quality {
+      Full = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full);
+      Eighth = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
+      Quarter = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
+    };
   }
 }
 
@@ -1412,46 +1556,29 @@ Jpeg/render jpeg bytes shrink planes rgb = {
   ?/Ok (Photo/Picture (width = colors.width, height, decode-ns = Timer/stop()))
 }
 
-// Fills `bytes` with the whole file.
-photo/read-whole : {n : i64}. file/num, mut varray u8 n -> ?(Failed Photo/Error | Ok) ! IO;
-photo/read-whole file bytes = {
-  varray/clear (mut bytes);
-  switch file/read file (mut bytes) {
-    Ok = ?/Ok;
-    Err = ?/Failed Photo/Error/CantRead;
-    TooBig = ?/Failed Photo/Error/FileTooBig;
-  }
-}
-
-// Fills `bytes` with the second image of the file's image list, which is the camera's preview.
+// Fills `bytes` with the camera's preview, which the file's image list points to.
 photo/read-preview : {n : i64}. file/num, mut varray u8 n -> ?(Failed Photo/Error | Ok) ! IO;
 photo/read-preview file bytes = {
-  #done : ?(Failed Photo/Error | Ok) -> ?(Failed Photo/Error | Ok);
-  #done x = x;
+  #err : Photo/Error -> ?(Failed Photo/Error | Ok);
+  #err x = ?/Failed x;
 
-  // The image list is in the first few KB.
+  Ok _ = file/read-up-to file 131_072 (mut bytes) else switch {
+    Err = #err Photo/Error/CantRead;
+    FileTooBig = #err Photo/Error/FileTooBig;
+  }
+  Ok found = Jpeg/Mpf/preview bytes[0 ..] else #err Photo/Error/NoPreview;
   varray/clear (mut bytes);
-  Ok _ = file/read-range file (offset = 0, count = 131_072) (mut bytes) else switch {
-    Err = #done (?/Failed Photo/Error/CantRead);
-    TooBig = #done (?/Failed Photo/Error/FileTooBig);
-  }
-  Ok found = Jpeg/Mpf/second-image bytes[0 ..] else switch {
-    None = #done (?/Failed Photo/Error/NoPreview);
-  }
-  varray/clear (mut bytes);
-  Ok size = file/read-range file (offset = found.start, count = found.size) (mut bytes) else switch {
-    Err = #done (?/Failed Photo/Error/CantRead);
-    TooBig = #done (?/Failed Photo/Error/FileTooBig);
-  }
-  if size != found.size {
-    #done (?/Failed Photo/Error/NoPreview);
+  Ok = file/read-part file found (mut bytes) else switch {
+    Err = #err Photo/Error/CantRead;
+    FileTooBig = #err Photo/Error/FileTooBig;
+    FileTooSmall = #err Photo/Error/NoPreview;
   }
   ?/Ok
 }
 
-// Loads the photo in the file `filename` into `rgb` at `quality`.
-load-photo : {r : i64}. file/name, Photo/Quality, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/Picture) ! IO + Timer;
-load-photo filename quality scratch rgb = {
+// Loads the photo in the file `filename` into `rgb`, as `view` says.
+load-photo : {n : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 n -> ?(Failed Photo/Error | Ok Photo/Picture) ! IO + Timer;
+load-photo filename view scratch rgb = {
   #done : ?(Failed Photo/Error | Ok Photo/Picture) -> ?(Failed Photo/Error | Ok Photo/Picture);
   #done x = x;
 
@@ -1460,37 +1587,124 @@ load-photo filename quality scratch rgb = {
   }
   defer file/close file;
 
-  Ok = (if quality == Photo/Quality/Preview {
-    photo/read-preview file (mut scratch.image-buf)
+  should-read-preview : bool = view.source == Photo/Source/Preview;
+
+  varray/clear (mut scratch.jpeg-bytes);
+
+  result : ?(Failed Photo/Error | Ok) = if should-read-preview {
+    photo/read-preview file (mut scratch.jpeg-bytes)
   } else {
-    photo/read-whole file (mut scratch.image-buf)
-  }) else switch {
-    Failed reason = #done (?/Failed reason);
-  }
-  Ok jpeg = Jpeg/Header/parse scratch.image-buf[0 ..] else switch {
+    switch file/read file (mut scratch.jpeg-bytes) {
+      Ok = ?/Ok;
+      Err = ?/Failed Photo/Error/CantRead;
+      FileTooBig = ?/Failed Photo/Error/FileTooBig;
+    }
+  };
+  Ok = result else Failed reason = #done (?/Failed reason);
+
+  Ok jpeg = Jpeg/Header/parse scratch.jpeg-bytes[0 ..] else switch {
     Bad = #done (?/Failed Photo/Error/Bad);
     Unsupported = #done (?/Failed Photo/Error/Unsupported);
   }
-  Jpeg/render jpeg scratch.image-buf[0 ..] (Photo/Quality/shrink quality) (mut scratch.planes) (mut rgb)
+  Jpeg/render jpeg scratch.jpeg-bytes[0 ..] (Photo/Quality/shrink view.quality) (mut scratch.planes) (mut rgb)
 }
 
-// Loads and shows the photo and logs the times. A preview that can't be loaded shows the photo at `Eighth`; the result
-// says which quality was shown.
-show-photo : {r : i64}. file/name, Photo/Quality, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/Quality) ! IO + Timer + Console;
-show-photo name quality scratch rgb = {
-  #done : ?(Failed Photo/Error | Ok Photo/Quality) -> ?(Failed Photo/Error | Ok Photo/Quality);
+// Loads and shows the photo and logs the times. If the preview can't be loaded, the photo shows at 1/8 instead; the
+// result is the view that was shown.
+show-photo : {r : i64}. file/name, Photo/View, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/View) ! IO + Timer + Console;
+show-photo name view scratch rgb = {
+  #done : ?(Failed Photo/Error | Ok Photo/View) -> ?(Failed Photo/Error | Ok Photo/View);
   #done x = x;
 
-  Ok loaded = load-photo name quality (mut scratch) (mut rgb) else Failed reason = {
-    if quality == Photo/Quality/Preview {
-      #done (show-photo name Photo/Quality/Eighth (mut scratch) (mut rgb));
+  Ok loaded = load-photo name view (mut scratch) (mut rgb) else Failed reason = {
+    if view.source == Photo/Source/Preview {
+      #done (show-photo name (Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Eighth)) (mut scratch) (mut rgb));
     }
     #done (?/Failed reason);
   }
   Timer/start();
   plat/present rgb[0 ..] (cast! i32 loaded.width) (cast! i32 loaded.height);
-  log-photo name.data[0 ..] quality loaded.decode-ns Timer/stop();
-  ?/Ok quality
+  log-photo name.data[0 ..] view loaded.decode-ns Timer/stop();
+  ?/Ok view
+}
+
+// A photo's thumbnail: its preview at 1/8, if it has one and the picture fits.
+Photo/Thumbnail : type = data (
+  width : i64,
+  height : i64,
+  // 3 bytes a pixel, in at most 256 by 256 pixels.
+  pixels : varray u8 196_608,
+);
+
+// Where a photo's thumbnail is.
+Photo/Place : type {
+  | Untried
+  | Absent
+  | Slot i64
+}
+
+// The thumbnails of the photos in a list. A photo's place is `places[its index]`, and the slots are in the order the
+// thumbnails were loaded.
+Photo/Thumbnails : type = data (
+  places : varray Photo/Place 16_384,
+  slots : varray Photo/Thumbnail 4096,
+);
+
+// Starts again with `count` photos and no thumbnails.
+Photo/Thumbnails/reset : mut Photo/Thumbnails, i64 -> unit;
+Photo/Thumbnails/reset thumbnails count = {
+  varray/clear (mut thumbnails.places);
+  varray/clear (mut thumbnails.slots);
+  for (0i64 ..< count) \_ = {
+    varray/push! (mut thumbnails.places) Photo/Place/Untried;
+  }
+}
+
+// Loads the thumbnail of photo `index` of `list`, unless that was tried. `rgb` is where it is rendered first.
+Photo/Thumbnails/load : {r : i64}. Photo/List, i64, mut Photo/Thumbnails, mut Photo/Scratch, mut varray u8 r -> unit ! IO + Timer;
+Photo/Thumbnails/load list index thumbnails scratch rgb = {
+  untried : bool = switch thumbnails.places[index] {
+    Untried = true;
+    Absent = false;
+    Slot _ = false;
+  };
+  if untried {
+    place : Photo/Place = Photo/Thumbnails/render list index (mut thumbnails) (mut scratch) (mut rgb);
+    set thumbnails.places[index] = place;
+  }
+}
+
+// Renders the thumbnail of photo `index` of `list` into a new slot, if it has one and there is room.
+Photo/Thumbnails/render : {r : i64}. Photo/List, i64, mut Photo/Thumbnails, mut Photo/Scratch, mut varray u8 r -> Photo/Place ! IO + Timer;
+Photo/Thumbnails/render list index thumbnails scratch rgb = {
+  #done : Photo/Place -> Photo/Place;
+  #done x = x;
+
+  Ok name = Photo/List/path list index else switch {
+    Failed _ = #done Photo/Place/Absent;
+  }
+  view : Photo/View = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Eighth);
+  Ok loaded = load-photo name view (mut scratch) (mut rgb) else switch {
+    Failed _ = #done Photo/Place/Absent;
+  }
+  bytes : i64 = (loaded.width * loaded.height) * 3;
+  slot : i64 = varray/len thumbnails.slots;
+  if (bytes > 196_608) || (slot >= 4096) {
+    #done Photo/Place/Absent;
+  }
+  varray/push! (mut thumbnails.slots) (Photo/Thumbnail (width = loaded.width, height = loaded.height, pixels = varray/empty()));
+  varray/append! (mut thumbnails.slots[slot].pixels) rgb[0 ..< bytes];
+  Photo/Place/Slot slot
+}
+
+// The sum of a thumbnail's bytes, to compare two with.
+Photo/Thumbnail/sum : Photo/Thumbnail -> u64;
+Photo/Thumbnail/sum thumbnail = {
+  mut total : u64 = 0;
+  for (0i64 ..< ((thumbnail.width * thumbnail.height) * 3)) \k = {
+    set total = total + cast u64 thumbnail.pixels[k];
+  }
+  total
 }
 
 // The photos to look through: the JPEGs in a directory, in order, or the one file named.
@@ -1500,7 +1714,7 @@ Photo/List : type = data (
   // The names of the files in the directory, each followed by a 0.
   names : varray u8 1_048_576,
   // Each photo's name, as its place in `names`, in order. The file named has an empty one.
-  photos : varray (start : i64, len : i64) 16_384,
+  photos : varray (offset : i64, count : i64) 16_384,
   in-directory : bool,
 );
 
@@ -1519,27 +1733,27 @@ Photo/List/read {n} filename = {
   names-len : i64 = plat/list-dir filename (mut names);
   in-directory : bool = names-len >= 0;
 
-  mut photos : varray (start : i64, len : i64) 16_384 = varray/empty();
+  mut photos : varray (offset : i64, count : i64) 16_384 = varray/empty();
   if in-directory {
-    loop 0i64 \start = {
-      if start < names-len {
-        len : i64 = {
-          loop start \end = {
+    loop 0i64 \offset = {
+      if offset < names-len {
+        count : i64 = {
+          loop offset \end = {
             if names[end] == 0 {
-              end - start
+              end - offset
             } else {
               loop (end + 1);
             }
           }
         };
-        if is-jpeg-name names[start ..< (start + len)] {
-          varray/push! (mut photos) (start, len);
+        if is-jpeg-name names[offset ..< (offset + count)] {
+          varray/push! (mut photos) (offset, count);
         }
-        loop (start + len + 1);
+        loop (offset + count + 1);
       }
     }
   } else {
-    varray/push! (mut photos) (start = 0, len = 0);
+    varray/push! (mut photos) (offset = 0, count = 0);
   }
   if varray/len photos == 0 {
     #done (?/Failed Photo/Error/NoPhotos);
@@ -1557,9 +1771,9 @@ Photo/List/path list index = {
   mut path : varray u8 4096 = varray/empty();
   varray/append! (mut path) list.named[0 ..];
   if list.in-directory {
-    name : (start : i64, len : i64) = list.photos[index];
+    name : (offset : i64, count : i64) = list.photos[index];
     varray/push! (mut path) 47;
-    varray/append! (mut path) list.names[name.start ..< (name.start + name.len)];
+    varray/append! (mut path) list.names[name.offset ..< (name.offset + name.count)];
   }
   switch file/name/from-bytes path[0 ..] {
     Ok name = ?/Ok name;
@@ -1568,9 +1782,9 @@ Photo/List/path list index = {
 }
 
 // Opens the window on the first of `list` and looks through it: the arrow keys go to the next and the previous photo,
-// space to the next quality of the one shown, and escape ends it.
-browse : {r : i64}. Photo/List, Photo/Quality, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok) ! IO + Timer + Console;
-browse list quality scratch rgb = {
+// space to the next view of the photo shown, and escape ends it.
+browse : {r : i64}. Photo/List, Photo/View, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok) ! IO + Timer + Console;
+browse list view scratch rgb = {
   #done : ?(Failed Photo/Error | Ok) -> ?(Failed Photo/Error | Ok);
   #done x = x;
 
@@ -1579,16 +1793,16 @@ browse list quality scratch rgb = {
   Ok first-name = Photo/List/path list 0 else switch {
     Failed reason = #done (?/Failed reason);
   }
-  Ok _ = show-photo first-name quality (mut scratch) (mut rgb) else switch {
+  Ok _ = show-photo first-name view (mut scratch) (mut rgb) else switch {
     Failed reason = #done (?/Failed reason);
   }
 
   mut event : array i32 4 = array/repeat 0;
-  loop 0i64 quality \index current-quality = {
+  loop 0i64 view \index current = {
     got : i32 = plat/poll-event (mut event);
     if got == 0 {
       _ = libc/usleep 10_000;
-      loop index current-quality;
+      loop index current;
     }
     kind : i32 = event[0];
     key : i32 = event[1];
@@ -1601,17 +1815,17 @@ browse list quality scratch rgb = {
         else index;
       };
       // Space goes from the preview to a quarter to the whole photo and back.
-      next-quality : Photo/Quality = if key == 4 { Photo/Quality/next current-quality } else { current-quality };
+      next-view : Photo/View = if key == 4 { Photo/View/next current } else { current };
       Ok next-name = Photo/List/path list next else switch {
         Failed reason = #done (?/Failed reason);
       }
-      Ok _ = show-photo next-name next-quality (mut scratch) (mut rgb) else switch {
+      Ok _ = show-photo next-name next-view (mut scratch) (mut rgb) else switch {
         Failed reason = #done (?/Failed reason);
       }
-      loop next next-quality;
+      loop next next-view;
     }
     if (kind != 6) && ((kind != 1) || (key != 3)) {
-      loop index current-quality;
+      loop index current;
     }
   }
   ?/Ok
@@ -1624,119 +1838,120 @@ write-ppm width height rgb = {
   Console/put rgb[0 ..< ((width * height) * 3)];
 }
 
-log-photo : {n : i64}. array u8 n, Photo/Quality, u64, u64 -> unit ! Console;
-log-photo path quality decode-ns present-ns = {
+log-photo : {n : i64}. array u8 n, Photo/View, u64, u64 -> unit ! Console;
+log-photo path view decode-ns present-ns = {
   Console/put "decoded ";
   Console/put path;
-  switch quality {
-    Preview = Console/put " (preview)";
-    Eighth = Console/put " (1/8)";
-    Quarter = Console/put " (1/4)";
-    Full = Console/put " (full)";
+  switch view.source {
+    Whole = switch view.quality {
+      Eighth = Console/put " (1/8)";
+      Quarter = Console/put " (1/4)";
+      Full = Console/put " (full)";
+    }
+    Preview = switch view.quality {
+      Eighth = Console/put " (preview, 1/8)";
+      Quarter = Console/put " (preview, 1/4)";
+      Full = Console/put " (preview)";
+    }
   }
   show " in {decode-ns / 1_000_000} ms, shown in {present-ns / 1_000_000} ms" console/put;
   console/endln();
 }
 
-main : unit -> i64 ! IO;
-main _ = {
-  #exit-failure : i64;
-  #exit-failure = 1;
+////////////////////////////////////////////////////////////////////////////////
+// args
 
-  // Says why, and ends with the failing status.
-  #fail : Photo/Error -> i64;
-  #fail reason = {
-    Photo/Error/write reason;
-    1
+// Command-line arguments.
+Args : type = data varray (offset : i64, count : i64) 64;
+
+// Initialize command-line arguments.
+Args/initialize : unit -> Args ! IO;
+Args/initialize _ = {
+  args : {n : i64}. array u8 n = process/args();
+  mut spans : varray (offset : i64, count : i64) 64 = varray/empty();
+  loop 0 \offset = {
+    if offset < n {
+      Some count = u8s/find args[offset ..] 0 else bug "a string has no zero byte";
+      varray/push! (mut spans) (offset, count);
+      loop (offset + count + 1);
+    }
   }
+  Args spans
+}
 
-  args : {args-len : i64}. array u8 args-len = process/args();
-
-  args-spans : varray (start : i64, len : i64) 64 = {
-    mut args-spans : varray (start : i64, len : i64) 64 = varray/empty();
-    parse-arg-spans args (mut args-spans);
-    args-spans
-  };
-
-  if varray/len args-spans < 2 {
-    err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | bench]\n";
-    #exit-failure;
-  }
-
-  mode-span : (start : i64, len : i64) = if varray/len args-spans > 2 { args-spans[2] } else { (start = 0, len = 0) };
-  mode : {mode-len : i64}. array u8 mode-len = args[mode-span.start ..< (mode-span.start + mode-span.len)];
-
-  filename-span : (start : i64, len : i64) = args-spans[1];
-  filename : {filename-len : i64}. array u8 filename-len = args[filename-span.start ..< (filename-span.start + filename-span.len)];
-
-  Ok list = Photo/List/read filename else switch {
-    Failed reason = #fail reason;
-  }
-
-  mut scratch : Photo/Scratch = Photo/Scratch (image-buf = varray/empty(), planes = array/repeat varray/empty());
-  mut rgb : varray u8 73_400_320 = varray/empty();
-
-  // Only the window and the modes named for it use the photo's preview; the others test the decoders.
-  quality : Photo/Quality = switch mode {
-    "ppm8" = Photo/Quality/Eighth;
-    "bench8" = Photo/Quality/Eighth;
-    "ppm4" = Photo/Quality/Quarter;
-    "bench4" = Photo/Quality/Quarter;
-    "ppm-preview" = Photo/Quality/Preview;
-    "bench-preview" = Photo/Quality/Preview;
-    "" = Photo/Quality/Preview;
-    else Photo/Quality/Full;
-  };
-
-  mut started : varray u64 256 = varray/empty();
-  with Timer timer (mut started);
-  mut held : varray u8 4096 = varray/empty();
-  with Console console (mut held);
-  defer Console/flush();
-
-  switch mode {
-    "" = {
-      Ok = browse list quality (mut scratch) (mut rgb) else switch {
-        Failed reason = #fail reason;
+Args/positional : Args, i64 -> {n : i64}. array u8 n ! IO;
+Args/positional args i = {
+  bytes : {n : i64}. array u8 n = process/args();
+  found : (offset : i64, count : i64) = loop 1 i \at left = {
+    if at >= varray/len args.data {
+      (offset = 0, count = 0)
+    } else {
+      span : (offset : i64, count : i64) = args.data[at];
+      arg : {a : i64}. array u8 a = bytes[span.offset ..< (span.offset + span.count)];
+      when {
+        Args/is-option arg = loop (at + 1) left;
+        left > 0 = loop (at + 1) (left - 1);
+        else span;
       }
     }
-    else {
-      Ok photo-name = Photo/List/path list 0 else switch {
-        Failed reason = #fail reason;
+  };
+  bytes[found.offset ..< (found.offset + found.count)]
+}
+
+Args/named : {k : i64}. Args, array u8 k -> {m : i64}. array u8 m ! IO;
+Args/named {k} args name = {
+  bytes : {n : i64}. array u8 n = process/args();
+  found : (offset : i64, count : i64) = loop 1 \at = {
+    if at >= varray/len args.data {
+      (offset = 0, count = 0)
+    } else {
+      span : (offset : i64, count : i64) = args.data[at];
+      arg : {a : i64}. array u8 a = bytes[span.offset ..< (span.offset + span.count)];
+      if Args/is-option arg
+        && (span.count > (k + 2))
+        && Args/has-at arg 2 name
+        && (arg[k + 2] == '=') {
+        (offset = span.offset + (k + 3), count = span.count - (k + 3))
+      } else {
+        loop (at + 1);
       }
-      Ok first = load-photo photo-name quality (mut scratch) (mut rgb) else switch {
-        Failed reason = #fail reason;
-      }
-      switch mode {
-        "ppm" = write-ppm first.width first.height rgb[0 ..];
-        "ppm8" = write-ppm first.width first.height rgb[0 ..];
-        "ppm4" = write-ppm first.width first.height rgb[0 ..];
-        "ppm-preview" = write-ppm first.width first.height rgb[0 ..];
-        "bench" = {
-          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
-          console/endln();
-        }
-        "bench8" = {
-          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
-          console/endln();
-        }
-        "bench4" = {
-          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
-          console/endln();
-        }
-        "bench-preview" = {
-          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
-          console/endln();
-        }
-        else {
-          err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | bench]\n";
-          #exit-failure;
-        }
+    }
+  };
+  bytes[found.offset ..< (found.offset + found.count)]
+}
+
+Args/flag : {k : i64}. Args, array u8 k -> bool ! IO;
+Args/flag {k} args name = {
+  bytes : {n : i64}. array u8 n = process/args();
+  loop 1 \at = {
+    if at >= varray/len args.data {
+      false
+    } else {
+      span : (offset : i64, count : i64) = args.data[at];
+      arg : {a : i64}. array u8 a = bytes[span.offset ..< (span.offset + span.count)];
+      if Args/is-option arg
+        && (span.count == (k + 2))
+        && Args/has-at arg 2 name {
+        true
+      } else {
+        loop (at + 1);
       }
     }
   }
+}
 
-  0
+Args/is-option : {a : i64}. array u8 a -> bool;
+Args/is-option arg = Args/has-at arg 0 "--";
+
+Args/has-at : {a : i64, k : i64}. array u8 a, i64, array u8 k -> bool;
+Args/has-at {a, k} arg from part = {
+  ((from + k) <= a) && (loop 0 \i = {
+    when {
+      i == k = true;
+      arg[from + i] != part[i] = false;
+      else loop (i + 1);
+    }
+  })
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1815,10 +2030,44 @@ file/close file = {
   _ = libc/close file.data;
 }
 
-// Read a byte range of a file.
-file/read-range : {n : i64}. file/num, (offset : i64, count : i64), mut varray u8 n -> ?(Err | TooBig | Ok i64) ! IO;
-file/read-range {n} file (offset, count) out = {
-  #done : ?(Err | TooBig | Ok i64) -> ?(Err | TooBig | Ok i64);
+// Read a part of a file.
+file/read-part : {n : i64}. file/num, (offset : i64, count : i64), mut varray u8 n -> ?(Err | FileTooBig | FileTooSmall | Ok) ! IO;
+file/read-part {n} file range out = {
+  start : i64 = varray/len out;
+  switch file/_read-part-up-to file range (mut out) {
+    Ok added = {
+      if added == range.count {
+        ?/Ok
+      } else {
+        varray/truncate! (mut out) start;
+        ?/FileTooSmall
+      }
+    }
+    Err = ?/Err;
+    FileTooBig = ?/FileTooBig;
+  }
+}
+
+// Read a file, up to the given number of bytes.
+file/read-up-to : {n : i64}. file/num, i64, mut varray u8 n -> ?(Err | FileTooBig | Ok i64) ! IO;
+file/read-up-to file count out = file/_read-part-up-to file (offset = 0, count) (mut out);
+
+// Read an entire file.
+file/read : {n : i64}. file/num, mut varray u8 n -> ?(Err | FileTooBig | Ok) ! IO;
+file/read {n} file out = {
+  // One more than fits, to tell a file that is too big from one that just fits.
+  count : i64 = (n - varray/len out) + 1;
+  switch file/read-up-to file count (mut out) {
+    Ok _ = ?/Ok;
+    Err = ?/Err;
+    FileTooBig = ?/FileTooBig;
+  }
+}
+
+// Read a part of a file, allowing short reads.
+file/_read-part-up-to : {n : i64}. file/num, (offset : i64, count : i64), mut varray u8 n -> ?(Err | FileTooBig | Ok i64) ! IO;
+file/_read-part-up-to {n} file (offset, count) out = {
+  #done : ?(Err | FileTooBig | Ok i64) -> ?(Err | FileTooBig | Ok i64);
   #done x = x;
 
   start : i64 = varray/len out;
@@ -1838,22 +2087,11 @@ file/read-range {n} file (offset, count) out = {
       }
       num-bytes > (n - varray/len out) = {
         varray/truncate! (mut out) start;
-        #done ?/TooBig;
+        #done ?/FileTooBig;
       }
     }
     varray/append! (mut out) chunk[0 ..< num-bytes];
     loop (added + num-bytes);
-  }
-}
-
-// Read an entire file.
-file/read : {n : i64}. file/num, mut varray u8 n -> ?(Err | TooBig | Ok) ! IO;
-file/read {n} file out = {
-  count : i64 = (n - varray/len out) + 1;
-  switch file/read-range file (offset = 0, count) (mut out) {
-    Ok _ = ?/Ok;
-    Err = ?/Err;
-    TooBig = ?/TooBig;
   }
 }
 
