@@ -35,4 +35,8 @@ int plat_poll_event(PlatEvent *out);
 // until the next call, or the end of the program.
 void plat_present(const unsigned char *rgb, int w, int h);
 
+// Show a w*h RGB buffer (same layout as above) in a strip along the bottom of the window: h pixels high, one pixel to a
+// point, at the left. The picture from plat_present gets the rest of the window above it. The buffer is copied.
+void plat_present_strip(const unsigned char *rgb, int w, int h);
+
 #endif

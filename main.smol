@@ -25,6 +25,8 @@ main _ = {
 
   mut scratch : Photo/Scratch = Photo/Scratch (jpeg-bytes = varray/empty(), planes = array/repeat varray/empty());
   mut rgb : varray u8 73_400_320 = varray/empty();
+  mut thumbnails : Photo/Thumbnails = Photo/Thumbnails (places = varray/empty(), slots = varray/empty(), render = varray/empty());
+  mut strip : varray u8 16_777_216 = varray/empty();
 
   // Only the window and the modes named for it use the photo's preview; the others test the decoders.
   view : Photo/View = switch mode {
@@ -48,18 +50,16 @@ main _ = {
 
   switch mode {
     "" = {
-      Ok = browse list view (mut scratch) (mut rgb) else switch {
+      Ok = browse list view (mut scratch) (mut rgb) (mut thumbnails) (mut strip) else switch {
         Failed reason = #fail reason;
       }
     }
     "thumbnails" = {
-      mut thumbnails : Photo/Thumbnails = Photo/Thumbnails (places = varray/empty(), slots = varray/empty());
-      mut thumbnail-rgb : varray u8 16_777_216 = varray/empty();
       count : i64 = Photo/List/count list;
       Photo/Thumbnails/reset (mut thumbnails) count;
       loop 0i64 \index = {
         if index < count {
-          Photo/Thumbnails/load list index (mut thumbnails) (mut scratch) (mut thumbnail-rgb);
+          Photo/Thumbnails/load list index (mut thumbnails) (mut scratch);
           Ok name = Photo/List/path list index else switch {
             Failed reason = #fail reason;
           }
@@ -1288,6 +1288,9 @@ plat/poll-event event = extern plat_poll_event event;
 plat/present : {n : i64}. array u8 n, i32, i32 -> unit ! IO;
 plat/present {n} rgb w h = extern plat_present rgb w h;
 
+plat/present-strip : {n : i64}. array u8 n, i32, i32 -> unit ! IO;
+plat/present-strip {n} rgb w h = extern plat_present_strip rgb w h;
+
 libc/usleep : u32 -> i32 ! IO;
 libc/usleep microseconds = extern usleep microseconds;
 
@@ -1648,6 +1651,8 @@ Photo/Place : type {
 Photo/Thumbnails : type = data (
   places : varray Photo/Place 16_384,
   slots : varray Photo/Thumbnail 4096,
+  // Where a thumbnail is rendered before it goes in a slot.
+  render : varray u8 16_777_216,
 );
 
 // Starts again with `count` photos and no thumbnails.
@@ -1660,23 +1665,49 @@ Photo/Thumbnails/reset thumbnails count = {
   }
 }
 
-// Loads the thumbnail of photo `index` of `list`, unless that was tried. `rgb` is where it is rendered first.
-Photo/Thumbnails/load : {r : i64}. Photo/List, i64, mut Photo/Thumbnails, mut Photo/Scratch, mut varray u8 r -> unit ! IO + Timer;
-Photo/Thumbnails/load list index thumbnails scratch rgb = {
-  untried : bool = switch thumbnails.places[index] {
+Photo/Thumbnails/untried? : Photo/Thumbnails, i64 -> bool;
+Photo/Thumbnails/untried? thumbnails index = {
+  switch thumbnails.places[index] {
     Untried = true;
     Absent = false;
     Slot _ = false;
-  };
-  if untried {
-    place : Photo/Place = Photo/Thumbnails/render list index (mut thumbnails) (mut scratch) (mut rgb);
+  }
+}
+
+// The photo nearest to `index` whose thumbnail was not tried, or -1 if all of `count` were.
+Photo/Thumbnails/nearest-untried : Photo/Thumbnails, i64, i64 -> i64;
+Photo/Thumbnails/nearest-untried thumbnails index count = {
+  #done : i64 -> i64;
+  #done x = x;
+
+  loop 0i64 \distance = {
+    if distance < count {
+      after : i64 = index + distance;
+      if (after < count) && Photo/Thumbnails/untried? thumbnails after {
+        #done after;
+      }
+      before : i64 = index - distance;
+      if (before >= 0) && Photo/Thumbnails/untried? thumbnails before {
+        #done before;
+      }
+      loop (distance + 1);
+    }
+  }
+  -1
+}
+
+// Loads the thumbnail of photo `index` of `list`, unless that was tried.
+Photo/Thumbnails/load : Photo/List, i64, mut Photo/Thumbnails, mut Photo/Scratch -> unit ! IO + Timer;
+Photo/Thumbnails/load list index thumbnails scratch = {
+  if Photo/Thumbnails/untried? thumbnails index {
+    place : Photo/Place = Photo/Thumbnails/render list index (mut thumbnails) (mut scratch);
     set thumbnails.places[index] = place;
   }
 }
 
 // Renders the thumbnail of photo `index` of `list` into a new slot, if it has one and there is room.
-Photo/Thumbnails/render : {r : i64}. Photo/List, i64, mut Photo/Thumbnails, mut Photo/Scratch, mut varray u8 r -> Photo/Place ! IO + Timer;
-Photo/Thumbnails/render list index thumbnails scratch rgb = {
+Photo/Thumbnails/render : Photo/List, i64, mut Photo/Thumbnails, mut Photo/Scratch -> Photo/Place ! IO + Timer;
+Photo/Thumbnails/render list index thumbnails scratch = {
   #done : Photo/Place -> Photo/Place;
   #done x = x;
 
@@ -1684,7 +1715,7 @@ Photo/Thumbnails/render list index thumbnails scratch rgb = {
     Failed _ = #done Photo/Place/Absent;
   }
   view : Photo/View = Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Eighth);
-  Ok loaded = load-photo name view (mut scratch) (mut rgb) else switch {
+  Ok loaded = load-photo name view (mut scratch) (mut thumbnails.render) else switch {
     Failed _ = #done Photo/Place/Absent;
   }
   bytes : i64 = (loaded.width * loaded.height) * 3;
@@ -1693,7 +1724,7 @@ Photo/Thumbnails/render list index thumbnails scratch rgb = {
     #done Photo/Place/Absent;
   }
   varray/push! (mut thumbnails.slots) (Photo/Thumbnail (width = loaded.width, height = loaded.height, pixels = varray/empty()));
-  varray/append! (mut thumbnails.slots[slot].pixels) rgb[0 ..< bytes];
+  varray/append! (mut thumbnails.slots[slot].pixels) thumbnails.render[0 ..< bytes];
   Photo/Place/Slot slot
 }
 
@@ -1705,6 +1736,109 @@ Photo/Thumbnail/sum thumbnail = {
     set total = total + cast u64 thumbnail.pixels[k];
   }
   total
+}
+
+// Shows the thumbnail of photo `index` in the window, if it has one. It stays as it is, in its slot, until the next
+// picture is shown.
+Photo/Thumbnails/show : Photo/Thumbnails, i64 -> unit ! IO;
+Photo/Thumbnails/show thumbnails index = {
+  switch thumbnails.places[index] {
+    Untried = {};
+    Absent = {};
+    Slot slot = {
+      width : i64 = thumbnails.slots[slot].width;
+      height : i64 = thumbnails.slots[slot].height;
+      plat/present thumbnails.slots[slot].pixels[0 ..< ((width * height) * 3)] (cast! i32 width) (cast! i32 height);
+    }
+  }
+}
+
+// The strip of thumbnails along the bottom of the window, as a picture. Each photo has a cell that is `pitch` pixels
+// wide, and the strip scrolls to keep the selected photo in the middle.
+Photo/Strip/height : unit -> i64;
+Photo/Strip/height _ = 216;
+
+Photo/Strip/pitch : unit -> i64;
+Photo/Strip/pitch _ = 216;
+
+// Fills the rectangle at `x`, `y`, `w` by `h` with grey, where it is inside the strip, which is `width` wide.
+Photo/Strip/fill : {r : i64}. mut varray u8 r, i64, i64, i64, i64, i64, u8 -> unit;
+Photo/Strip/fill strip width x y w h grey = {
+  height : i64 = Photo/Strip/height();
+  for (0i64 ..< h) \row = {
+    for (0i64 ..< w) \column = {
+      px : i64 = x + column;
+      py : i64 = y + row;
+      if (px >= 0) && (px < width) && (py >= 0) && (py < height) {
+        at : i64 = ((py * width) + px) * 3;
+        set strip[at] = grey;
+        set strip[at + 1] = grey;
+        set strip[at + 2] = grey;
+      }
+    }
+  }
+}
+
+// A thumbnail that is not there, as a grey rectangle the size of a typical one, in the cell that starts at `x`.
+Photo/Strip/placeholder : {r : i64}. mut varray u8 r, i64, i64, bool, u8 -> unit;
+Photo/Strip/placeholder strip width x selected grey = {
+  left : i64 = x + ((Photo/Strip/pitch() - 203) / 2);
+  top : i64 = (Photo/Strip/height() - 135) / 2;
+  if selected {
+    Photo/Strip/fill (mut strip) width (left - 3) (top - 3) 209 141 230;
+  }
+  Photo/Strip/fill (mut strip) width left top 203 135 grey;
+}
+
+// Draws the strip, `width` pixels wide, for photo `selected` of `count`.
+Photo/Strip/draw : {r : i64}. Photo/Thumbnails, i64, i64, i64, mut varray u8 r -> unit;
+Photo/Strip/draw thumbnails selected count width strip = {
+  height : i64 = Photo/Strip/height();
+  pitch : i64 = Photo/Strip/pitch();
+  Rgb/ensure (mut strip) ((width * height) * 3);
+  for (0i64 ..< ((width * height) * 3)) \k = {
+    set strip[k] = 24;
+  }
+  left : i64 = ((selected * pitch) + (pitch / 2)) - (width / 2);
+  first : i64 = if left < 0 { 0 } else { left / pitch };
+  end : i64 = (((left + width) / pitch) + 1);
+  last : i64 = if end < count { end } else { count };
+  for (first ..< last) \index = {
+    x : i64 = (index * pitch) - left;
+    switch thumbnails.places[index] {
+      Untried = Photo/Strip/placeholder (mut strip) width x (index == selected) 44;
+      Absent = Photo/Strip/placeholder (mut strip) width x (index == selected) 70;
+      Slot slot = {
+        w : i64 = thumbnails.slots[slot].width;
+        h : i64 = thumbnails.slots[slot].height;
+        left-edge : i64 = x + ((pitch - w) / 2);
+        top : i64 = (height - h) / 2;
+        if index == selected {
+          Photo/Strip/fill (mut strip) width (left-edge - 3) (top - 3) (w + 6) (h + 6) 230;
+        }
+        for (0i64 ..< h) \row = {
+          for (0i64 ..< w) \column = {
+            px : i64 = left-edge + column;
+            if (px >= 0) && (px < width) {
+              from : i64 = ((row * w) + column) * 3;
+              at : i64 = (((top + row) * width) + px) * 3;
+              set strip[at] = thumbnails.slots[slot].pixels[from];
+              set strip[at + 1] = thumbnails.slots[slot].pixels[from + 1];
+              set strip[at + 2] = thumbnails.slots[slot].pixels[from + 2];
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Draws the strip and shows it in the window.
+Photo/Strip/show : {r : i64}. Photo/Thumbnails, i64, i64, i64, mut varray u8 r -> unit ! IO;
+Photo/Strip/show thumbnails selected count width strip = {
+  Photo/Strip/draw thumbnails selected count width (mut strip);
+  height : i64 = Photo/Strip/height();
+  plat/present-strip strip[0 ..< ((width * height) * 3)] (cast! i32 width) (cast! i32 height);
 }
 
 // The photos to look through: the JPEGs in a directory, in order, or the one file named.
@@ -1783,12 +1917,13 @@ Photo/List/path list index = {
 
 // Opens the window on the first of `list` and looks through it: the arrow keys go to the next and the previous photo,
 // space to the next view of the photo shown, and escape ends it.
-browse : {r : i64}. Photo/List, Photo/View, mut Photo/Scratch, mut varray u8 r -> ?(Failed Photo/Error | Ok) ! IO + Timer + Console;
-browse list view scratch rgb = {
+browse : {r : i64, s : i64}. Photo/List, Photo/View, mut Photo/Scratch, mut varray u8 r, mut Photo/Thumbnails, mut varray u8 s -> ?(Failed Photo/Error | Ok) ! IO + Timer + Console;
+browse list view scratch rgb thumbnails strip = {
   #done : ?(Failed Photo/Error | Ok) -> ?(Failed Photo/Error | Ok);
   #done x = x;
 
   count : i64 = Photo/List/count list;
+  Photo/Thumbnails/reset (mut thumbnails) count;
   plat/open-window 800 600 "phpto\u{0}";
   Ok first-name = Photo/List/path list 0 else switch {
     Failed reason = #done (?/Failed reason);
@@ -1796,16 +1931,29 @@ browse list view scratch rgb = {
   Ok _ = show-photo first-name view (mut scratch) (mut rgb) else switch {
     Failed reason = #done (?/Failed reason);
   }
+  Photo/Strip/show thumbnails 0 count 800 (mut strip);
 
   mut event : array i32 4 = array/repeat 0;
-  loop 0i64 view \index current = {
+  loop 0i64 view 800i64 \index current width = {
     got : i32 = plat/poll-event (mut event);
     if got == 0 {
+      // Nothing to do: load the thumbnail nearest the photo shown that is not loaded yet.
+      nearest : i64 = Photo/Thumbnails/nearest-untried thumbnails index count;
+      if nearest >= 0 {
+        Photo/Thumbnails/load list nearest (mut thumbnails) (mut scratch);
+        Photo/Strip/show thumbnails index count width (mut strip);
+        loop index current width;
+      }
       _ = libc/usleep 10_000;
-      loop index current;
+      loop index current width;
     }
     kind : i32 = event[0];
     key : i32 = event[1];
+    if kind == 5 {
+      new-width : i64 = cast i64 event[2];
+      Photo/Strip/show thumbnails index count new-width (mut strip);
+      loop index current new-width;
+    }
     if (kind == 1) && ((key == 1)
       || (key == 2)
       || (key == 4)) {
@@ -1819,13 +1967,20 @@ browse list view scratch rgb = {
       Ok next-name = Photo/List/path list next else switch {
         Failed reason = #done (?/Failed reason);
       }
+      // The photo itself takes a while to decode, so another photo's thumbnail is shown until it is. Not for the same
+      // photo, where the picture on the screen is better.
+      if (next != index) && (next-view.source == Photo/Source/Whole) {
+        Photo/Thumbnails/load list next (mut thumbnails) (mut scratch);
+        Photo/Thumbnails/show thumbnails next;
+      }
+      Photo/Strip/show thumbnails next count width (mut strip);
       Ok _ = show-photo next-name next-view (mut scratch) (mut rgb) else switch {
         Failed reason = #done (?/Failed reason);
       }
-      loop next next-view;
+      loop next next-view width;
     }
     if (kind != 6) && ((kind != 1) || (key != 3)) {
-      loop index current;
+      loop index current width;
     }
   }
   ?/Ok

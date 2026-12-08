@@ -8,6 +8,11 @@ static BOOL g_quit_requested;
 static int g_last_h;
 static int g_last_w;
 
+// The photo fills the window above the strip.
+static CALayer *g_main_layer;
+static CALayer *g_strip_layer;
+static int g_strip_h;
+
 @interface PlatDelegate : NSObject <NSWindowDelegate>
 @end
 
@@ -19,6 +24,18 @@ static int g_last_w;
 @end
 
 static PlatDelegate *g_delegate;
+
+static void layout_layers(void) {
+    NSSize size = [[g_window contentView] frame].size;
+    CGFloat strip = g_strip_h;
+    if (strip > size.height)
+        strip = size.height;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [g_strip_layer setFrame:CGRectMake(0, 0, size.width, strip)];
+    [g_main_layer setFrame:CGRectMake(0, strip, size.width, size.height - strip)];
+    [CATransaction commit];
+}
 
 void plat_open_window(int w, int h, const char *title) {
     [NSApplication sharedApplication];
@@ -43,8 +60,16 @@ void plat_open_window(int w, int h, const char *title) {
     [g_window setTitle:[NSString stringWithUTF8String:title]];
 
     [[g_window contentView] setWantsLayer:YES];
-    [[[g_window contentView] layer] setContentsGravity:kCAGravityResizeAspect];
-    [[[g_window contentView] layer] setBackgroundColor:CGColorGetConstantColor(kCGColorBlack)];
+    CALayer *root = [[g_window contentView] layer];
+    [root setBackgroundColor:CGColorGetConstantColor(kCGColorBlack)];
+    g_main_layer = [CALayer layer];
+    [g_main_layer setContentsGravity:kCAGravityResizeAspect];
+    [g_main_layer setContentsScale:[g_window backingScaleFactor]];
+    [root addSublayer:g_main_layer];
+    g_strip_layer = [CALayer layer];
+    [g_strip_layer setContentsGravity:kCAGravityBottomLeft];
+    [g_strip_layer setMagnificationFilter:kCAFilterNearest];
+    [root addSublayer:g_strip_layer];
 
     [g_window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -53,6 +78,7 @@ void plat_open_window(int w, int h, const char *title) {
     NSSize size = [[g_window contentView] frame].size;
     g_last_w = (int)size.width;
     g_last_h = (int)size.height;
+    layout_layers();
 }
 
 static void mouse_pos(NSEvent *ev, int *x, int *y) {
@@ -135,24 +161,49 @@ int plat_poll_event(PlatEvent *out) {
     if ((int)size.width != g_last_w || (int)size.height != g_last_h) {
         g_last_w = (int)size.width;
         g_last_h = (int)size.height;
+        layout_layers();
         *out = (PlatEvent){PLAT_EVENT_RESIZE, 0, g_last_w, g_last_h};
         return 1;
     }
     return 0;
 }
 
-void plat_present(const unsigned char *rgb, int w, int h) {
-    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, rgb, (CFIndex)w * h * 3, kCFAllocatorNull);
+static CGImageRef make_image(CFDataRef data, int w, int h) {
     CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGImageRef image =
         CGImageCreate(w, h, 8, 24, (size_t)w * 3, space, kCGImageAlphaNone | kCGBitmapByteOrderDefault, provider, NULL,
                       false, kCGRenderingIntentDefault);
-    [[[g_window contentView] layer] setContents:(__bridge id)image];
-    [CATransaction flush];
-
-    CGImageRelease(image);
     CGColorSpaceRelease(space);
     CGDataProviderRelease(provider);
+    return image;
+}
+
+// Sets a layer's picture at once, with no fade from the one before.
+static void set_picture(CALayer *layer, CGImageRef image) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [layer setContents:(__bridge id)image];
+    [CATransaction commit];
+    [CATransaction flush];
+}
+
+void plat_present(const unsigned char *rgb, int w, int h) {
+    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, rgb, (CFIndex)w * h * 3, kCFAllocatorNull);
+    CGImageRef image = make_image(data, w, h);
+    set_picture(g_main_layer, image);
+    CGImageRelease(image);
+    CFRelease(data);
+}
+
+void plat_present_strip(const unsigned char *rgb, int w, int h) {
+    if (w <= 0 || h <= 0)
+        return;
+    CFDataRef data = CFDataCreate(NULL, rgb, (CFIndex)w * h * 3);
+    CGImageRef image = make_image(data, w, h);
+    g_strip_h = h;
+    layout_layers();
+    set_picture(g_strip_layer, image);
+    CGImageRelease(image);
     CFRelease(data);
 }
