@@ -1,4 +1,5 @@
 #include "platform.h"
+#include <sys/stat.h>
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -317,4 +318,13 @@ void plat_draw(const PlatPlacement *list, int count) {
     g_previous_count = used_count;
     [CATransaction commit];
     [CATransaction flush];
+}
+
+int plat_file_stamp(const char *path, long long *out) {
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return 0;
+    out[0] = st.st_size;
+    out[1] = (long long)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+    return 1;
 }

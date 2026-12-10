@@ -69,4 +69,8 @@ typedef struct {
 // does not is taken off. Nothing is remembered about the order of calls: the list is the whole scene.
 void plat_draw(const PlatPlacement *list, int count);
 
+// The size in bytes and the time of last modification, in nanoseconds since 1970, of the file at the NUL-terminated
+// `path`, put in out[0] and out[1]. Returns 1, or 0 if there is no such file.
+int plat_file_stamp(const char *path, long long *out);
+
 #endif
