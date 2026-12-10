@@ -1,3 +1,78 @@
+main : unit -> u8 ! IO;
+main _ = {
+  #fail reason = {
+    Photo/Error/write reason;
+    1
+  }
+
+  #usage = {
+    err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | ppm4 | ppm8 | ppm-preview | ppm-thumbnail | bench | bench4 | bench8 | bench-preview | bench-thumbnail | bench-threads | thumbnails]\n";
+    1
+  }
+
+  args : Args = Args/initialize();
+
+  filename : {filename-len : i64}. array u8 filename-len = Args/positional args 0;
+  if filename-len == 0 { #usage; }
+
+  mode : Mode = Mode/parse (Args/positional args 1);
+  if mode == Mode/Unknown { #usage; }
+
+  Ok list = Photo/List/read filename else Failed reason = #fail reason;
+
+  mut scratch : Photo/Scratch = Photo/Scratch (jpeg-bytes = varray/empty(), planes = array/repeat varray/empty());
+  mut rgb : varray u8 73_400_320 = varray/empty();
+  mut thumbnails : Photo/Thumbnails = Photo/Thumbnails (places = varray/empty(), slots = varray/empty(), stickers = varray/empty(), render = varray/empty());
+
+  mut started : varray u64 256 = varray/empty();
+  with Timer timer (mut started);
+  mut held : varray u8 4096 = varray/empty();
+  with Console console (mut held);
+  defer Console/flush();
+
+  switch mode {
+    Window = {
+      Ok = browse list (Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full)) (mut scratch) (mut thumbnails) else Failed reason = #fail reason;
+    }
+    Thumbnails = {
+      count : i64 = Photo/List/count list;
+      Photo/Thumbnails/reset (mut thumbnails) count;
+      loop 0i64 \index = {
+        if index < count {
+          Photo/Thumbnails/load list index (mut thumbnails) (mut scratch);
+          Ok name = Photo/List/path list index else Failed reason = #fail reason;
+          Console/put name.data[0 ..];
+          switch thumbnails.places[index] {
+            Untried = Console/put " untried";
+            Absent = Console/put " none";
+            Slot slot = show " {thumbnails.slots[slot].width}x{thumbnails.slots[slot].height} sum {Photo/Thumbnail/sum thumbnails.slots[slot]}" console/put;
+          }
+          console/endln();
+          loop (index + 1);
+        }
+      }
+    }
+    Threads = {
+      Ok photo-name = Photo/List/path list 0 else Failed reason = #fail reason;
+      Pipe/bench photo-name (mut scratch);
+    }
+    Decode decoding = {
+      Ok photo-name = Photo/List/path list 0 else Failed reason = #fail reason;
+      Ok first = load-photo photo-name decoding.view (mut scratch) (mut rgb) else Failed reason = #fail reason;
+      switch decoding.output {
+        Ppm = write-ppm first.width first.height rgb[0 ..];
+        Bench = {
+          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
+          console/endln();
+        }
+      }
+    }
+    Unknown = #usage;
+  }
+
+  0
+}
+
 // What the program is asked to do, from the name of its mode: the window, a list of the thumbnails of a directory, or to
 // decode the first photo as the mode's view and write it as a PPM or only say how long that took.
 Mode : type = data ?(
@@ -53,83 +128,6 @@ Mode/parse {n} mode = {
       }
     }
   }
-}
-
-main : unit -> u8 ! IO;
-main _ = {
-  #fail reason = {
-    Photo/Error/write reason;
-    1
-  }
-
-  #usage = {
-    err-piece "usage: phpto FILE-OR-DIRECTORY [ppm | ppm4 | ppm8 | ppm-preview | ppm-thumbnail | bench | bench4 | bench8 | bench-preview | bench-thumbnail | bench-threads | thumbnails]\n";
-    1
-  }
-
-  args : Args = Args/initialize();
-
-  filename : {filename-len : i64}. array u8 filename-len = Args/positional args 0;
-  mode : {mode-len : i64}. array u8 mode-len = Args/positional args 1;
-
-  what : Mode = Mode/parse mode;
-  if (filename-len == 0) || (what == Mode/Unknown) {
-    #usage;
-  }
-
-  Ok list = Photo/List/read filename else Failed reason = #fail reason;
-
-  mut scratch : Photo/Scratch = Photo/Scratch (jpeg-bytes = varray/empty(), planes = array/repeat varray/empty());
-  mut rgb : varray u8 73_400_320 = varray/empty();
-  mut thumbnails : Photo/Thumbnails = Photo/Thumbnails (places = varray/empty(), slots = varray/empty(), stickers = varray/empty(), render = varray/empty());
-
-  mut started : varray u64 256 = varray/empty();
-  with Timer timer (mut started);
-  mut held : varray u8 4096 = varray/empty();
-  with Console console (mut held);
-  defer Console/flush();
-
-  switch what {
-    Window = {
-      Ok = browse list (Photo/View (source = Photo/Source/Preview, quality = Photo/Quality/Full)) (mut scratch) (mut thumbnails) else Failed reason = #fail reason;
-    }
-    Thumbnails = {
-      count : i64 = Photo/List/count list;
-      Photo/Thumbnails/reset (mut thumbnails) count;
-      loop 0i64 \index = {
-        if index < count {
-          Photo/Thumbnails/load list index (mut thumbnails) (mut scratch);
-          Ok name = Photo/List/path list index else Failed reason = #fail reason;
-          Console/put name.data[0 ..];
-          switch thumbnails.places[index] {
-            Untried = Console/put " untried";
-            Absent = Console/put " none";
-            Slot slot = show " {thumbnails.slots[slot].width}x{thumbnails.slots[slot].height} sum {Photo/Thumbnail/sum thumbnails.slots[slot]}" console/put;
-          }
-          console/endln();
-          loop (index + 1);
-        }
-      }
-    }
-    Threads = {
-      Ok photo-name = Photo/List/path list 0 else Failed reason = #fail reason;
-      Pipe/bench photo-name (mut scratch);
-    }
-    Decode decoding = {
-      Ok photo-name = Photo/List/path list 0 else Failed reason = #fail reason;
-      Ok first = load-photo photo-name decoding.view (mut scratch) (mut rgb) else Failed reason = #fail reason;
-      switch decoding.output {
-        Ppm = write-ppm first.width first.height rgb[0 ..];
-        Bench = {
-          show "decode: {first.decode-ns / 1_000_000} ms" console/put;
-          console/endln();
-        }
-      }
-    }
-    Unknown = #usage;
-  }
-
-  0
 }
 
 Jpeg/Header : type = data (
@@ -1174,17 +1172,6 @@ Jpeg/colors jpeg scale = {
   ?/Ok (Jpeg/Colors (width, horizontals, verticals, plane-widths, columns, red-to-red, blue-to-green, red-to-green, blue-to-blue))
 }
 
-// Four samples, each twice over: the 8 pixels that 4 samples of a chroma plane at half the width are for.
-Jpeg/double : array u8 4 -> array u8 8;
-Jpeg/double four = {
-  mut eight : array u8 8 = array/repeat 0;
-  for (0i64 ..< 4) \j = {
-    set eight[j * 2] = four[j];
-    set eight[(j * 2) + 1] = four[j];
-  }
-  eight
-}
-
 // Converts image rows `first-row` up to `end-row` to RGB. `planes` holds just those rows, so its first row is image
 // row `first-row`, which must be a whole number of units down.
 Jpeg/to-rgb : {m : i64, r : i64}. Jpeg/Header, Jpeg/Colors, array (varray u8 m) 3, mut varray u8 r, i64, i64 -> unit;
@@ -1211,19 +1198,21 @@ Jpeg/to-rgb jpeg colors planes rgb first-row end-row = {
     for (0i64 ..< (vector-end / 8)) \group = {
       x : i64 = group * 8;
       // A plane at half the width has a sample for two pixels. Taken as one piece each, so there is one bounds check.
-      cb : array u8 8 = if cb-doubled { Jpeg/double planes[1][(row-starts[1] + (x / 2)) for 4] } else { planes[1][(row-starts[1] + x) for 8] };
-      cr : array u8 8 = if cr-doubled { Jpeg/double planes[2][(row-starts[2] + (x / 2)) for 4] } else { planes[2][(row-starts[2] + x) for 8] };
+      cb : array u8 8 = if cb-doubled {
+        u8s/duplicate planes[1][(row-starts[1] + (x / 2)) for 4]
+      } else {
+        planes[1][(row-starts[1] + x) for 8]
+      };
+      cr : array u8 8 = if cr-doubled {
+        u8s/duplicate planes[2][(row-starts[2] + (x / 2)) for 4]
+      } else {
+        planes[2][(row-starts[2] + x) for 8]
+      };
       mut red : array u8 8 = array/repeat 0;
       mut green : array u8 8 = array/repeat 0;
       mut blue : array u8 8 = array/repeat 0;
       Jpeg/rgb-8 planes[0][(row-starts[0] + x) for 8] cb cr (mut red) (mut green) (mut blue);
-      mut pixels : array u8 24 = array/repeat 0;
-      for (0i64 ..< 8) \i = {
-        set pixels[i * 3] = red[i];
-        set pixels[(i * 3) + 1] = green[i];
-        set pixels[(i * 3) + 2] = blue[i];
-      }
-      set rgb[(((y * width) + x) * 3) for 24] = pixels;
+      set rgb[(((y * width) + x) * 3) for 24] = u8s/interleave3 red green blue;
     }
     for (vector-end ..< width) \x = {
       y-at : i64 = row-starts[0] + colors.columns[0][x];
