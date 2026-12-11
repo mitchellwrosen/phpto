@@ -136,8 +136,10 @@ Jpeg/Header : type = data (
   width : u16,
   components : array Jpeg/Component 3,
   quant-tables : array (array u8 64) 4,
-  // The same, as `Jpeg/scaled-quant` makes them, for the IDCT, by place in a block rather than by position in the zigzag.
-  scaled-quant : array (array f32 64) 4,
+  // The same, as `Jpeg/place-quant` makes them, for the IDCT, by place in a block rather than by position in the zigzag.
+  place-quant : array (array i32 64) 4,
+  // Option B's, as `Jpeg/place-quant16` makes them.
+  place-quant16 : array (array i32 64) 4,
   dc-tables : array Jpeg/Dc-table 2,
   ac-tables : array Jpeg/Ac-table 2,
   scan-start : i64,
@@ -426,8 +428,9 @@ Jpeg/Header/parse {n} bytes = {
           set components[i].dc-table = dc-table;
           set components[i].ac-table = ac-table;
         }
-        scaled-quant : array (array f32 64) 4 = array/from (\t = Jpeg/scaled-quant quant-tables[t]);
-        ?/Ok (Jpeg/Header (precision, height, width, components, quant-tables, scaled-quant, dc-tables, ac-tables, scan-start = next-segment-pos))
+        place-quant : array (array i32 64) 4 = array/from (\t = Jpeg/place-quant quant-tables[t]);
+        place-quant16 : array (array i32 64) 4 = array/from (\t = Jpeg/place-quant16 quant-tables[t]);
+        ?/Ok (Jpeg/Header (precision, height, width, components, quant-tables, place-quant, place-quant16, dc-tables, ac-tables, scan-start = next-segment-pos))
       }
 
       // Start of frame (baseline DCT)
@@ -546,7 +549,7 @@ Jpeg/Bits/skip reader count = {
 
 // The coefficients of a row of units, as `Jpeg/read-unit-row` reads them and `Jpeg/transform-unit-row` uses them: for
 // each block in turn, the DC and then each of the others that are not zero, as the place in the block (in the layout of
-// `zigzag-turned`) and the value before it is multiplied by the quantisation. `ends[b]` is where the entries of block
+// `zigzag`) and the value before it is multiplied by the quantisation. `ends[b]` is where the entries of block
 // `b` end. There is room for 64 entries in each of 3072 blocks, the most that a row of units 8192 samples across has.
 Jpeg/Slot : type = data (
   places : array u8 196_608,
@@ -598,7 +601,7 @@ Jpeg/decode-block bytes reader dc-table ac-table dc-prediction slot fill = {
       }
       position : i64 = k + run;
       if position < 64 {
-        set slot.places[fill] = cast u8 zigzag-turned[position];
+        set slot.places[fill] = cast u8 zigzag[position];
         set slot.values[fill] = cast% i16 value;
         set fill = fill + 1;
         loop (position + 1);
@@ -622,7 +625,7 @@ Jpeg/decode-block bytes reader dc-table ac-table dc-prediction slot fill = {
     // A run past the end of the block is corrupt data.
     if position < 64 {
       value : i64 = Jpeg/Bits/read-signed (mut reader) symbol;
-      set slot.places[fill] = cast u8 zigzag-turned[position];
+      set slot.places[fill] = cast u8 zigzag[position];
       set slot.values[fill] = cast% i16 value;
       set fill = fill + 1;
       loop (position + 1);
@@ -633,7 +636,7 @@ Jpeg/decode-block bytes reader dc-table ac-table dc-prediction slot fill = {
 // Reads a block for `Jpeg/decode-quarter`: only the DC and the three lowest AC coefficients (zigzag positions 1, 2 and 4,
 // which are `natural[1]`, `[8]` and `[9]`) are kept in `natural`; the rest are read past. Those three are the only ones the
 // caller must set to 0 again.
-Jpeg/decode-block-quarter : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Dc-table, Jpeg/Ac-table, array u8 64, mut i64, mut array f32 64 -> unit;
+Jpeg/decode-block-quarter : {n : i64}. array u8 n, mut Jpeg/Bits, Jpeg/Dc-table, Jpeg/Ac-table, array u8 64, mut i64, mut array i64 64 -> unit;
 Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-prediction natural = {
   if reader.bits-left < 32 {
     Jpeg/Bits/refill (mut reader) bytes;
@@ -641,7 +644,7 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
   dc-size : u8 = Jpeg/Huffman/decode-symbol (mut reader) dc-table.huffman;
 
   set dc-prediction = dc-prediction + Jpeg/Bits/read-signed (mut reader) dc-size;
-  set natural[0] = cast! f32 (dc-prediction * cast i64 quant-table[0]);
+  set natural[0] = dc-prediction * cast i64 quant-table[0];
 
   loop #done 1i64 \k = {
     if k >= 64 {
@@ -679,7 +682,7 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
       position : i64 = k + run;
       if position < 64 {
         if (position < 5) && (position != 3) {
-          set natural[zigzag[position]] = cast! f32 (value * cast i64 quant-table[position]);
+          set natural[zigzag[position]] = value * cast i64 quant-table[position];
         }
         loop (position + 1);
       }
@@ -703,12 +706,115 @@ Jpeg/decode-block-quarter bytes reader dc-table ac-table quant-table dc-predicti
     if position < 64 {
       if (position < 5) && (position != 3) {
         value : i64 = Jpeg/Bits/read-signed (mut reader) symbol;
-        set natural[zigzag[position]] = cast! f32 (value * cast i64 quant-table[position]);
+        set natural[zigzag[position]] = value * cast i64 quant-table[position];
       } else {
         Jpeg/Bits/skip (mut reader) (symbol & 0b00001111);
       }
       loop (position + 1);
     }
+  }
+}
+
+// The 1-D inverse DCT of libjpeg's `jpeg_idct_islow`, on eight vectors at once: each lane of the eight results is made
+// from that lane of the eight inputs. The results are 2^13 times too big, and the caller rounds them off.
+Jpeg/islow : array (array i32 8) 8 -> array (array i32 8) 8;
+Jpeg/islow i = {
+  even-a : array i32 8 = (i[2] +% i[6]) *% 4433;
+  even2 : array i32 8 = even-a +% (i[6] *% -15137);
+  even3 : array i32 8 = even-a +% (i[2] *% 6270);
+  even0 : array i32 8 = (i[0] +% i[4]) << 13;
+  even1 : array i32 8 = (i[0] -% i[4]) << 13;
+  tmp10 : array i32 8 = even0 +% even3;
+  tmp13 : array i32 8 = even0 -% even3;
+  tmp11 : array i32 8 = even1 +% even2;
+  tmp12 : array i32 8 = even1 -% even2;
+  z1 : array i32 8 = i[7] +% i[1];
+  z2 : array i32 8 = i[5] +% i[3];
+  z3 : array i32 8 = i[7] +% i[3];
+  z4 : array i32 8 = i[5] +% i[1];
+  z5 : array i32 8 = (z3 +% z4) *% 9633;
+  z1m : array i32 8 = z1 *% -7373;
+  z2m : array i32 8 = z2 *% -20995;
+  z3m : array i32 8 = (z3 *% -16069) +% z5;
+  z4m : array i32 8 = (z4 *% -3196) +% z5;
+  odd0 : array i32 8 = ((i[7] *% 2446) +% z1m) +% z3m;
+  odd1 : array i32 8 = ((i[5] *% 16819) +% z2m) +% z4m;
+  odd2 : array i32 8 = ((i[3] *% 25172) +% z2m) +% z3m;
+  odd3 : array i32 8 = ((i[1] *% 12299) +% z1m) +% z4m;
+  [
+    tmp10 +% odd3,
+    tmp11 +% odd2,
+    tmp12 +% odd1,
+    tmp13 +% odd0,
+    tmp13 -% odd0,
+    tmp12 -% odd1,
+    tmp11 -% odd2,
+    tmp10 -% odd3,
+  ]
+}
+
+// Option B: the 1-D inverse DCT of Arai, Agui and Nakajima in 16 bits, on eight vectors at once as `Jpeg/islow` is. The
+// inputs are scaled as for the float `Jpeg/aan` (`Jpeg/scaled-quant`) and then by 2 to the 5, and the results are 2 to the
+// 5 times the pixels. The sums stop at the largest and smallest `i16` (`+|`, `-|`), where a wrap would flip a bright pixel
+// to a dark one. Where the AAN transform multiplies by more than 1, the number is added to its product by what is over 1.
+Jpeg/aan16 : array (array i16 8) 8 -> array (array i16 8) 8;
+Jpeg/aan16 i = {
+  tmp10 : array i16 8 = i[0] +| i[4];
+  tmp11 : array i16 8 = i[0] -| i[4];
+  tmp13 : array i16 8 = i[2] +| i[6];
+  diff26 : array i16 8 = i[2] -| i[6];
+  tmp12 : array i16 8 = (diff26 +| i16s/mul-by-fraction diff26 13573) -| tmp13;
+  even0 : array i16 8 = tmp10 +| tmp13;
+  even3 : array i16 8 = tmp10 -| tmp13;
+  even1 : array i16 8 = tmp11 +| tmp12;
+  even2 : array i16 8 = tmp11 -| tmp12;
+  z13 : array i16 8 = i[5] +| i[3];
+  z10 : array i16 8 = i[5] -| i[3];
+  z11 : array i16 8 = i[1] +| i[7];
+  z12 : array i16 8 = i[1] -| i[7];
+  odd7 : array i16 8 = z11 +| z13;
+  diff11 : array i16 8 = z11 -| z13;
+  odd11 : array i16 8 = diff11 +| i16s/mul-by-fraction diff11 13573;
+  sum5 : array i16 8 = z10 +| z12;
+  z5 : array i16 8 = sum5 +| i16s/mul-by-fraction sum5 27779;
+  odd10 : array i16 8 = (z5 -| z12) -| i16s/mul-by-fraction z12 2700;
+  odd12 : array i16 8 = ((z5 -| z10) -| z10) -| i16s/mul-by-fraction z10 20091;
+  odd6 : array i16 8 = odd12 -| odd7;
+  odd5 : array i16 8 = odd11 -| odd6;
+  odd4 : array i16 8 = odd10 -| odd5;
+  [even0 +| odd7, even1 +| odd6, even2 +| odd5, even3 +| odd4, even3 -| odd4, even2 -| odd5, even1 -| odd6, even0 -| odd7]
+}
+
+// A quantization table, by place in a block (the way `Jpeg/idct` takes coefficients) rather than by zigzag position.
+Jpeg/place-quant : array u8 64 -> array i32 64;
+Jpeg/place-quant table = {
+  mut placed : array i32 64 = array/repeat 0;
+  for (0i64 ..< 64) \p = {
+    set placed[cast i64 zigzag[p]] = cast i32 table[p];
+  }
+  placed
+}
+
+// The 8x8 pixels of `coefficients`, a grid with a row for each row of the block, as the decoder makes it. `mask` has a
+// bit for each place that may be non-zero, row by row: a block that has only its DC is one flat colour, which the DC,
+// with the level shift in it, is.
+Jpeg/idct : array (array i32 8) 8, u64, mut array u8 64 -> unit;
+Jpeg/idct coefficients mask pixels = {
+  if mask == 1 {
+    set pixels = array/repeat (Jpeg/clamp-int (cast i64 ((coefficients[0][0] + 4) >> 3)));
+  } else {
+    // libjpeg goes down the block's columns first, rounded to 2 extra bits, and then along its rows, rounded to whole
+    // numbers; the order changes the last bit. The second pass makes columns, so that is turned.
+    mut across : array (array i32 8) 8 = Jpeg/islow coefficients;
+    for (0i64 ..< 8) \y = {
+      set across[y] = (across[y] +% 1024) >> 11;
+    }
+    down : array (array i32 8) 8 = i32s/transpose (Jpeg/islow (i32s/transpose across));
+    mut result : array i32 64 = array/repeat 0;
+    for (0i64 ..< 8) \y = {
+      set result[(y * 8) for 8] = (down[y] +% 131072) >> 18;
+    }
+    set pixels = i32s/clamp-u8 result;
   }
 }
 
@@ -756,11 +862,58 @@ Jpeg/scaled-quant table = {
   scaled
 }
 
-// The 8x8 pixels of `coefficients`, a grid with a row for each column of the block, as the decoder makes it. `mask` has a
+// Which IDCT `Jpeg/transform-unit-row` uses: option B, in 16 bits (`Jpeg/aan16`), or option A, bit for bit libjpeg's
+// `-dct int` (`Jpeg/islow`).
+idct-16-bit : known bool;
+idct-16-bit = false;
+
+Jpeg/clamp-i16 : i32 -> i16;
+Jpeg/clamp-i16 value = {
+  if {
+    value < -32768 = -32768;
+    value > 32767 = 32767;
+    else = cast% i16 value;
+  }
+}
+
+// A quantization table for `Jpeg/idct16`, by place in a block: each value times what the AAN transform scales its
+// frequencies by, an eighth for the two passes, 2 to the 5 for the 5 fractional bits of the 16-bit numbers, and 2 to the
+// 8 more, which `Jpeg/transform-unit-row-16` takes off after the multiplication, for the sake of the small values.
+Jpeg/place-quant16 : array u8 64 -> array i32 64;
+Jpeg/place-quant16 table = {
+  mut placed : array i32 64 = array/repeat 0;
+  for (0i64 ..< 64) \p = {
+    place : i64 = cast i64 zigzag[p];
+    scaled : f32 = ((cast f32 table[p] * aan-scale[place >> 3]) * aan-scale[place & 7]) * 1024.0;
+    set placed[place] = cast! i32 (f32/round scaled);
+  }
+  placed
+}
+
+// Option B: the 8x8 pixels of `coefficients` as `Jpeg/idct` makes them, but with the numbers 16 bits, 2 to the 5 times the
+// pixels, and the level shift in the DC as 4096.
+Jpeg/idct16 : array (array i16 8) 8, u64, mut array u8 64 -> unit;
+Jpeg/idct16 coefficients mask pixels = {
+  if mask == 1 {
+    set pixels = array/repeat (Jpeg/clamp-int ((cast i64 coefficients[0][0] + 16) >> 5));
+  } else {
+    // Down the columns, then along the rows, as `Jpeg/idct` does; the second pass makes columns, so that is turned.
+    across : array (array i16 8) 8 = Jpeg/aan16 coefficients;
+    down : array (array i16 8) 8 = i16s/transpose (Jpeg/aan16 (i16s/transpose across));
+    mut result : array i16 64 = array/repeat 0;
+    for (0i64 ..< 8) \y = {
+      set result[(y * 8) for 8] = (down[y] +| array/repeat 16) >> 5;
+    }
+    set pixels = i16s/clamp-u8 result;
+  }
+}
+
+// The float version of `Jpeg/idct`, not called now: it wants `Jpeg/scaled-quant` in place of `Jpeg/place-quant`, the DC with
+// 128.0 added, and the grid turned (`zigzag-turned`). The 8x8 pixels of `coefficients`, a grid with a row for each column of the block, as the decoder makes it. `mask` has a
 // bit for each place that may be non-zero, row by row: a block that has only its DC is one flat colour, which the DC,
 // with the level shift in it, is.
-Jpeg/idct : array (array f32 8) 8, u64, mut array u8 64 -> unit;
-Jpeg/idct coefficients mask pixels = {
+Jpeg/idct-float : array (array f32 8) 8, u64, mut array u8 64 -> unit;
+Jpeg/idct-float coefficients mask pixels = {
   if mask == 1 {
     set pixels = array/repeat (Jpeg/clamp-byte coefficients[0][0]);
   } else {
@@ -823,7 +976,14 @@ Jpeg/read-unit-row jpeg bytes reader dc-predictions slot = {
     for (0i64 ..< 3) \c = {
       component : Jpeg/Component = jpeg.components[c];
       for (0i64 ..< (component.vertical * component.horizontal)) \_ = {
-        Jpeg/decode-block bytes (mut reader) jpeg.dc-tables[component.dc-table] jpeg.ac-tables[component.ac-table] (mut dc-predictions[c]) (mut slot) (mut fill);
+        Jpeg/decode-block
+          bytes
+          (mut reader)
+          jpeg.dc-tables[component.dc-table]
+          jpeg.ac-tables[component.ac-table]
+          (mut dc-predictions[c])
+          (mut slot)
+          (mut fill);
         set slot.ends[b] = fill;
         set b = b + 1;
       }
@@ -831,19 +991,29 @@ Jpeg/read-unit-row jpeg bytes reader dc-predictions slot = {
   }
 }
 
-// Turns the blocks in `slot` into pixels in `planes`, from the top of them.
+// Turns the blocks in `slot` into pixels in `planes`, from the top of them, with the IDCT that `idct-16-bit` says.
 Jpeg/transform-unit-row : {m : i64}. Jpeg/Header, Jpeg/Slot, mut array (varray u8 m) 3 -> unit;
 Jpeg/transform-unit-row jpeg slot planes = {
+  if idct-16-bit {
+    Jpeg/transform-unit-row-16 jpeg slot (mut planes);
+  } else {
+    Jpeg/transform-unit-row-32 jpeg slot (mut planes);
+  }
+}
+
+// Turns the blocks in `slot` into pixels in `planes`, from the top of them, with option A.
+Jpeg/transform-unit-row-32 : {m : i64}. Jpeg/Header, Jpeg/Slot, mut array (varray u8 m) 3 -> unit;
+Jpeg/transform-unit-row-32 jpeg slot planes = {
   units-across : i64 = Jpeg/units-across jpeg;
   // `natural` is all zero at the start of each block: the rows that were used are zeroed again after the IDCT.
-  mut natural : array (array f32 8) 8 = array/repeat (array/repeat 0.0);
+  mut natural : array (array i32 8) 8 = array/repeat (array/repeat 0);
   mut block : array u8 64 = array/repeat 0;
   mut b : i64 = 0;
   mut start : i64 = 0;
   for (0i64 ..< units-across) \unit-column = {
     for (0i64 ..< 3) \c = {
       component : Jpeg/Component = jpeg.components[c];
-      quant-table : array f32 64 = jpeg.scaled-quant[component.quant-table];
+      quant-table : array i32 64 = jpeg.place-quant[component.quant-table];
       plane-width : i64 = units-across * component.horizontal * 8;
       for (0i64 ..< component.vertical) \block-row = {
         for (0i64 ..< component.horizontal) \block-column = {
@@ -852,15 +1022,62 @@ Jpeg/transform-unit-row jpeg slot planes = {
           mut mask : u64 = 0;
           for (start ..< end) \i = {
             place : i64 = cast i64 slot.places[i];
-            set natural[place >> 3][place & 7] = cast f32 slot.values[i] * quant-table[place];
+            set natural[place >> 3][place & 7] = cast i32 slot.values[i] *% quant-table[place];
             set mask = mask | (1u64 << cast% u8 place);
           }
-          // The DC has the level shift of 128 in it.
-          set natural[0][0] = natural[0][0] + 128.0;
+          // The DC has the level shift of 128 in it, as 1024: the DC counts for an eighth of each pixel.
+          set natural[0][0] = natural[0][0] +% 1024;
           Jpeg/idct natural mask (mut block);
           for (0i64 ..< 8) \v = {
             if ((mask >> cast! u8 (v * 8)) & 0b11111111) != 0 {
-              set natural[v] = array/repeat 0.0;
+              set natural[v] = array/repeat 0;
+            }
+          }
+          left : i64 = ((unit-column * component.horizontal) + block-column) * 8;
+          top : i64 = block-row * 8;
+          mut at : i64 = (top * plane-width) + left;
+          for (0i64 ..< 8) \row = {
+            set planes[c][at for 8] = block[(row * 8) for 8];
+            set at = at + plane-width;
+          }
+          set start = end;
+          set b = b + 1;
+        }
+      }
+    }
+  }
+}
+
+// The same with option B (`Jpeg/idct16`).
+Jpeg/transform-unit-row-16 : {m : i64}. Jpeg/Header, Jpeg/Slot, mut array (varray u8 m) 3 -> unit;
+Jpeg/transform-unit-row-16 jpeg slot planes = {
+  units-across : i64 = Jpeg/units-across jpeg;
+  // `natural` is all zero at the start of each block: the rows that were used are zeroed again after the IDCT.
+  mut natural : array (array i16 8) 8 = array/repeat (array/repeat 0);
+  mut block : array u8 64 = array/repeat 0;
+  mut b : i64 = 0;
+  mut start : i64 = 0;
+  for (0i64 ..< units-across) \unit-column = {
+    for (0i64 ..< 3) \c = {
+      component : Jpeg/Component = jpeg.components[c];
+      quant-table : array i32 64 = jpeg.place-quant16[component.quant-table];
+      plane-width : i64 = units-across * component.horizontal * 8;
+      for (0i64 ..< component.vertical) \block-row = {
+        for (0i64 ..< component.horizontal) \block-column = {
+          end : i64 = slot.ends[b];
+          // A bit for each place of `natural` that has a coefficient, row by row; the first place always has the DC.
+          mut mask : u64 = 0;
+          for (start ..< end) \i = {
+            place : i64 = cast i64 slot.places[i];
+            set natural[place >> 3][place & 7] = Jpeg/clamp-i16 (((cast i32 slot.values[i] *% quant-table[place]) +% 128) >> 8);
+            set mask = mask | (1u64 << cast% u8 place);
+          }
+          // The DC has the level shift of 128 in it, as 4096: 2 to the 5 for the fractional bits.
+          set natural[0][0] = Jpeg/clamp-i16 (cast i32 natural[0][0] +% 4096);
+          Jpeg/idct16 natural mask (mut block);
+          for (0i64 ..< 8) \v = {
+            if ((mask >> cast! u8 (v * 8)) & 0b11111111) != 0 {
+              set natural[v] = array/repeat 0;
             }
           }
           left : i64 = ((unit-column * component.horizontal) + block-column) * 8;
@@ -892,7 +1109,7 @@ Jpeg/Decoding : type = data (
 // `TooBig`.
 Jpeg/decode-start : {m : i64}. Jpeg/Header, mut array (varray u8 m) 3 -> ?(TooBig | Ok Jpeg/Decoding);
 Jpeg/decode-start {m} jpeg planes = {
-  needed : i64 = (Jpeg/units-across jpeg * (8 * Jpeg/max-horizontal jpeg)) * (8 * Jpeg/max-vertical jpeg);
+  needed : i64 = Jpeg/units-across jpeg * (8 * Jpeg/max-horizontal jpeg) * (8 * Jpeg/max-vertical jpeg);
   if needed > m {
     ?/TooBig
   } else {
@@ -904,7 +1121,7 @@ Jpeg/decode-start {m} jpeg planes = {
 }
 
 // Decodes the next row of units and converts it to `rgb`, and says whether there are more.
-Jpeg/decode-step : {n : i64, m : i64, r : i64}. Jpeg/Header, Jpeg/Colors, array u8 n, mut Jpeg/Decoding, mut Jpeg/Slot, mut array (varray u8 m) 3, mut varray u8 r -> ?(More | Done) ! IO;
+Jpeg/decode-step : {n : i64, m : i64, r : i64}. Jpeg/Header, Jpeg/Colors, array u8 n, mut Jpeg/Decoding, mut Jpeg/Slot, mut array (varray u8 m) 3, mut varray u8 r -> ?(More | Done);
 Jpeg/decode-step jpeg colors bytes decoding slot planes rgb = {
   height : i64 = cast i64 jpeg.height;
   Jpeg/read-unit-row jpeg bytes (mut decoding.reader) (mut decoding.dc-predictions) (mut slot);
@@ -917,7 +1134,7 @@ Jpeg/decode-step jpeg colors bytes decoding slot planes rgb = {
 }
 
 // Decodes a row of units at a time and converts it to `rgb`, as `Jpeg/decode-start` and `Jpeg/decode-step` say.
-Jpeg/decode : {n : i64, m : i64, r : i64}. Jpeg/Header, Jpeg/Colors, array u8 n, mut array (varray u8 m) 3, mut varray u8 r -> ?(TooBig | Done) ! IO;
+Jpeg/decode : {n : i64, m : i64, r : i64}. Jpeg/Header, Jpeg/Colors, array u8 n, mut array (varray u8 m) 3, mut varray u8 r -> ?(TooBig | Done);
 Jpeg/decode jpeg colors bytes planes rgb = {
   #done x = x;
 
@@ -1024,7 +1241,12 @@ Jpeg/decode-eighth {m} jpeg colors bytes planes rgb = {
         plane-width : i64 = units-across * component.horizontal;
         for (0i64 ..< component.vertical) \v = {
           for (0i64 ..< component.horizontal) \h = {
-            Jpeg/decode-block-eighth bytes (mut reader) jpeg.dc-tables[component.dc-table] jpeg.ac-tables[component.ac-table] (mut dc-predictions[c]);
+            Jpeg/decode-block-eighth
+              bytes
+              (mut reader)
+              jpeg.dc-tables[component.dc-table]
+              jpeg.ac-tables[component.ac-table]
+              (mut dc-predictions[c]);
             // The average, rounded to the nearest and kept in 0 to 255; the same as `Jpeg/clamp-byte` of the float.
             sample : i64 = (((dc-predictions[c] * dc-quant) + 4) >> 3) + 128;
             set planes[c][(((unit-row * component.vertical) + v) * plane-width) + ((unit-column * component.horizontal) + h)] = if {
@@ -1052,7 +1274,7 @@ Jpeg/decode-quarter {m} jpeg colors bytes planes rgb = {
 
   mut reader : Jpeg/Bits = Jpeg/Bits (pos = jpeg.scan-start, buffer = 0, bits-left = 0);
   mut dc-predictions : array i64 3 = array/repeat 0;
-  mut natural : array f32 64 = array/repeat 0.0;
+  mut natural : array i64 64 = array/repeat 0;
 
   units-across : i64 = Jpeg/units-across jpeg;
   units-down : i64 = Jpeg/units-down jpeg;
@@ -1073,19 +1295,29 @@ Jpeg/decode-quarter {m} jpeg colors bytes planes rgb = {
         plane-width : i64 = units-across * component.horizontal * 2;
         for (0i64 ..< component.vertical) \block-row = {
           for (0i64 ..< component.horizontal) \block-column = {
-            set natural[1] = 0.0;
-            set natural[8] = 0.0;
-            set natural[9] = 0.0;
-            Jpeg/decode-block-quarter bytes (mut reader) jpeg.dc-tables[component.dc-table] jpeg.ac-tables[component.ac-table] jpeg.quant-tables[component.quant-table] (mut dc-predictions[c]) (mut natural);
+            set natural[1] = 0;
+            set natural[8] = 0;
+            set natural[9] = 0;
+            Jpeg/decode-block-quarter
+              bytes
+              (mut reader)
+              jpeg.dc-tables[component.dc-table]
+              jpeg.ac-tables[component.ac-table]
+              jpeg.quant-tables[component.quant-table]
+              (mut dc-predictions[c])
+              (mut natural);
             for (0i64 ..< 2) \y = {
               for (0i64 ..< 2) \x = {
                 row : i64 = (((unit-row * component.vertical) + block-row) * 2) + y;
                 column : i64 = (((unit-column * component.horizontal) + block-column) * 2) + x;
                 // The block's lowest horizontal and vertical frequencies, added or taken away.
-                horizontal-sign : f32 = if x == 0 { 1.0 } else { -1.0 };
-                vertical-sign : f32 = if y == 0 { 1.0 } else { -1.0 };
-                value : f32 = ((natural[0] + (horizontal-sign * natural[1])) + (vertical-sign * natural[8])) + ((horizontal-sign * vertical-sign) * natural[9]);
-                set planes[c][(row * plane-width) + column] = Jpeg/clamp-byte ((value * 0.125) + 128.0);
+                horizontal-sign : i64 = if x == 0 { 1 } else { -1 };
+                vertical-sign : i64 = if y == 0 { 1 } else { -1 };
+                value : i64 = natural[0]
+                  + (horizontal-sign * natural[1])
+                  + (vertical-sign * natural[8])
+                  + (horizontal-sign * vertical-sign * natural[9]);
+                set planes[c][(row * plane-width) + column] = Jpeg/clamp-int (((value + 4) >> 3) + 128);
               }
             }
           }
@@ -1109,6 +1341,15 @@ Jpeg/clamp-byte value = {
   }
 }
 
+Jpeg/clamp-int : i64 -> u8;
+Jpeg/clamp-int value = {
+  if {
+    value < 0 = 0;
+    value > 255 = 255;
+    else = cast! u8 value;
+  }
+}
+
 Jpeg/rgb-8 : array u8 8, array u8 8, array u8 8, mut array u8 8, mut array u8 8, mut array u8 8 -> unit;
 Jpeg/rgb-8 y cb cr red green blue = {
   luma : array f32 8 = cast (array f32 8) y;
@@ -1119,6 +1360,21 @@ Jpeg/rgb-8 y cb cr red green blue = {
   set blue = f32s/round-clamp-u8 (f32s/scale-add! blue-diff 1.772 luma);
 }
 
+Jpeg/rgb-8i : array u8 8, array u8 8, array u8 8, mut array u8 8, mut array u8 8, mut array u8 8 -> unit;
+Jpeg/rgb-8i y cb cr red green blue = {
+  luma : array i32 8 = cast (array i32 8) y;
+  red-diff : array i32 8 = cast (array i32 8) cr - 128;
+  red-add : array i32 8 = ((red-diff * 91881) + 32768) >> 16;
+  set red = u16s/clamp-u8 (i32s/clamp-u16 (luma + red-add));
+
+  blue-diff : array i32 8 = cast (array i32 8) cb - 128;
+  green-add : array i32 8 = (((blue-diff * -22554) + (red-diff * -46802)) + 32768) >> 16;
+  set green = u16s/clamp-u8 (i32s/clamp-u16 (luma + green-add));
+
+  blue-add : array i32 8 = ((blue-diff * 116130) + 32768) >> 16;
+  set blue = u16s/clamp-u8 (i32s/clamp-u16 (luma + blue-add));
+}
+
 // What `Jpeg/to-rgb` needs for every row, worked out once.
 Jpeg/Colors : type = data (
   width : i64,
@@ -1126,18 +1382,12 @@ Jpeg/Colors : type = data (
   verticals : array i64 3,
   plane-widths : array i64 3,
   columns : array (varray i64 8192) 3,
-  red-to-red : array f32 256,
-  blue-to-green : array f32 256,
-  red-to-green : array f32 256,
-  blue-to-blue : array f32 256,
 );
 
 // For a picture with `scale` samples across and down for each 8 by 8 block: 8 is the whole photo, 2 a quarter and 1 an
 // eighth.
 Jpeg/colors : Jpeg/Header, i64 -> ?(TooWide | Ok Jpeg/Colors);
 Jpeg/colors jpeg scale = {
-  #done x = x;
-
   step : i64 = 8 / scale;
   width : i64 = (cast i64 jpeg.width + (step - 1)) / step;
   max-horizontal : i64 = Jpeg/max-horizontal jpeg;
@@ -1154,8 +1404,9 @@ Jpeg/colors jpeg scale = {
 
   // Which column of each plane each column of the image reads.
   mut columns : array (varray i64 8192) 3 = array/repeat varray/empty();
+  #too-wide = ?/TooWide;
   if width > 8192 {
-    #done ?/TooWide;
+    #too-wide;
   }
   for (0i64 ..< 3) \c = {
     for (0i64 ..< width) \x = {
@@ -1163,13 +1414,7 @@ Jpeg/colors jpeg scale = {
     }
   }
 
-  // What each chroma value adds to or takes from a pixel's red, green and blue.
-  red-to-red : array f32 256 = array/from (\v = 1.402 * (cast f32 (cast u8 v) - 128.0));
-  blue-to-green : array f32 256 = array/from (\v = 0.344136 * (cast f32 (cast u8 v) - 128.0));
-  red-to-green : array f32 256 = array/from (\v = 0.714136 * (cast f32 (cast u8 v) - 128.0));
-  blue-to-blue : array f32 256 = array/from (\v = 1.772 * (cast f32 (cast u8 v) - 128.0));
-
-  ?/Ok (Jpeg/Colors (width, horizontals, verticals, plane-widths, columns, red-to-red, blue-to-green, red-to-green, blue-to-blue))
+  ?/Ok (Jpeg/Colors (width, horizontals, verticals, plane-widths, columns))
 }
 
 // Converts image rows `first-row` up to `end-row` to RGB. `planes` holds just those rows, so its first row is image
@@ -1211,20 +1456,20 @@ Jpeg/to-rgb jpeg colors planes rgb first-row end-row = {
       mut red : array u8 8 = array/repeat 0;
       mut green : array u8 8 = array/repeat 0;
       mut blue : array u8 8 = array/repeat 0;
-      Jpeg/rgb-8 planes[0][(row-starts[0] + x) for 8] cb cr (mut red) (mut green) (mut blue);
+      Jpeg/rgb-8i planes[0][(row-starts[0] + x) for 8] cb cr (mut red) (mut green) (mut blue);
       set rgb[(((y * width) + x) * 3) for 24] = u8s/interleave3 red green blue;
     }
     for (vector-end ..< width) \x = {
       y-at : i64 = row-starts[0] + colors.columns[0][x];
       cb-at : i64 = row-starts[1] + colors.columns[1][x];
       cr-at : i64 = row-starts[2] + colors.columns[2][x];
-      luma : f32 = cast f32 planes[0][y-at];
-      blue : i64 = cast i64 planes[1][cb-at];
-      red : i64 = cast i64 planes[2][cr-at];
+      luma : i64 = cast i64 planes[0][y-at];
+      blue : i64 = cast i64 planes[1][cb-at] - 128;
+      red : i64 = cast i64 planes[2][cr-at] - 128;
       out : i64 = ((y * width) + x) * 3;
-      set rgb[out] = Jpeg/clamp-byte (luma + colors.red-to-red[red]);
-      set rgb[out + 1] = Jpeg/clamp-byte ((luma - colors.blue-to-green[blue]) - colors.red-to-green[red]);
-      set rgb[out + 2] = Jpeg/clamp-byte (luma + colors.blue-to-blue[blue]);
+      set rgb[out] = Jpeg/clamp-int (luma + (((red * 91881) + 32768) >> 16));
+      set rgb[out + 1] = Jpeg/clamp-int (luma + ((((blue * -22554) + (red * -46802)) + 32768) >> 16));
+      set rgb[out + 2] = Jpeg/clamp-int (luma + (((blue * 116130) + 32768) >> 16));
     }
   }
 }
@@ -1386,13 +1631,22 @@ Jpeg/Huffman/decode-symbol reader table = {
   }
 }
 
-// The same, with each place's row and column exchanged: where the coefficient goes in the grid the IDCT starts from, whose
+// Not used now (see `Jpeg/idct-float`): the same as `zigzag`, with each place's row and column exchanged: where the coefficient goes in the grid the IDCT starts from, whose
 // rows are the columns of the block, row by row.
 zigzag-turned : known (array (u8< 64) 64);
 zigzag-turned = [0, 8, 1, 2, 9, 16, 24, 17, 10, 3, 4, 11, 18, 25, 32, 40, 33, 26, 19, 12, 5, 6, 13, 20, 27, 34, 41, 48, 56, 49, 42, 35, 28, 21, 14, 7, 15, 22, 29, 36, 43, 50, 57, 58, 51, 44, 37, 30, 23, 31, 38, 45, 52, 59, 60, 53, 46, 39, 47, 54, 61, 62, 55, 63];
 
 zigzag : known (array (u8< 64) 64);
-zigzag = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
+zigzag = [
+  0, 1, 8, 16, 9, 2, 3, 10,
+  17, 24, 32, 25, 18, 11, 4, 5,
+  12, 19, 26, 33, 40, 48, 41, 34,
+  27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36,
+  29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46,
+  53, 60, 61, 54, 47, 55, 62, 63,
+];
 
 err-piece : {m : i64}. array u8 m -> unit ! IO;
 err-piece {m} piece = {
@@ -1442,7 +1696,7 @@ plat/KEY_DOWN = 6;
 
 // Whether any arrow key is down, given which keys are, by key code.
 Keys/arrow-down : bitset platform/Key -> bool;
-Keys/arrow-down held = ((held & bitset/of [platform/Key/Left, platform/Key/Right, platform/Key/Up, platform/Key/Down]) == bitset/empty()) == false;
+Keys/arrow-down held = ((held & bitset/of [platform/Key/Left, platform/Key/Right, platform/Key/Up, platform/Key/Down]) == bitset/empty) == false;
 
 // A sticker is a picture the platform keeps; the last argument of `plat/upload` is 0 to copy the pixels and 1 to read
 // them where they are, until the sticker is discarded. The number 0 is no sticker. The array of `plat/draw` is a list of
@@ -1703,7 +1957,7 @@ Photo/View/next view = {
 }
 
 // Renders the JPEG `bytes` into `rgb` at 1/`shrink` of its size: 8, 4 or 1.
-Jpeg/render : {n : i64, m : i64, r : i64}. Jpeg/Header, array u8 n, i64, mut array (varray u8 m) 3, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/Picture) ! IO + Timer;
+Jpeg/render : {n : i64, m : i64, r : i64}. Jpeg/Header, array u8 n, i64, mut array (varray u8 m) 3, mut varray u8 r -> ?(Failed Photo/Error | Ok Photo/Picture) ! Timer;
 Jpeg/render jpeg bytes shrink planes rgb = {
   #done x = x;
 
@@ -2423,7 +2677,7 @@ Photo/Window/draw on-screen thumbnails layout = {
 
 // Lets go of what was on screen, when something else is: a picture of the pool's goes back to it, and a sticker of
 // the window's own is taken off the platform.
-Photo/OnScreen/let-go : mut Pool, i32, i64 -> unit ! IO + Console;
+Photo/OnScreen/let-go : mut Pool, i32, i64 -> unit ! IO;
 Photo/OnScreen/let-go pool sticker buffer = {
   if buffer >= 0 {
     Pool/keep (mut pool) buffer;
@@ -2436,7 +2690,7 @@ Photo/OnScreen/let-go pool sticker buffer = {
 
 // Shows the `width` by `height` picture `pixels` above the grid, and lets go of the one that was. The pixels are not
 // copied, so they must stay as they are until the next call.
-Photo/OnScreen/show : {n : i64}. mut Photo/OnScreen, mut Pool, array u8 n, i64, i64, Photo/Thumbnails, Photo/Layout -> unit ! IO + Console;
+Photo/OnScreen/show : {n : i64}. mut Photo/OnScreen, mut Pool, array u8 n, i64, i64, Photo/Thumbnails, Photo/Layout -> unit ! IO;
 Photo/OnScreen/show on-screen pool pixels width height thumbnails layout = {
   previous : i32 = on-screen.sticker;
   previous-buffer : i64 = on-screen.buffer;
@@ -2448,7 +2702,7 @@ Photo/OnScreen/show on-screen pool pixels width height thumbnails layout = {
 
 // Shows the picture in kept pool buffer `i` above the grid, and lets go of the one that was. Its sticker is still there,
 // so nothing is uploaded.
-Photo/OnScreen/show-kept : mut Photo/OnScreen, mut Pool, i64, Photo/Thumbnails, Photo/Layout -> unit ! IO + Console;
+Photo/OnScreen/show-kept : mut Photo/OnScreen, mut Pool, i64, Photo/Thumbnails, Photo/Layout -> unit ! IO;
 Photo/OnScreen/show-kept on-screen pool i thumbnails layout = {
   previous : i32 = on-screen.sticker;
   previous-buffer : i64 = on-screen.buffer;
@@ -2461,7 +2715,7 @@ Photo/OnScreen/show-kept on-screen pool i thumbnails layout = {
 
 // Shows the picture in pool buffer `i`, `width` by `height` pixels, above the grid, and lets go of the one that was. The
 // buffer is not copied, so it stays as it is for as long as it is shown.
-Photo/OnScreen/show-buffer : mut Photo/OnScreen, mut Pool, Pixels, i64, i64, i64, Photo/Thumbnails, Photo/Layout -> unit ! IO + Console;
+Photo/OnScreen/show-buffer : mut Photo/OnScreen, mut Pool, Pixels, i64, i64, i64, Photo/Thumbnails, Photo/Layout -> unit ! IO;
 Photo/OnScreen/show-buffer on-screen pool pixels i width height thumbnails layout = {
   previous : i32 = on-screen.sticker;
   previous-buffer : i64 = on-screen.buffer;
@@ -2628,7 +2882,7 @@ Photo/Thumbnail/sum thumbnail = {
 
 // Shows the thumbnail of photo `index` in the window, if it has one. It stays as it is, in its slot, until the next
 // picture is shown.
-Photo/Thumbnails/show : Photo/Thumbnails, i64, mut Photo/OnScreen, mut Pool, Photo/Layout -> unit ! IO + Console;
+Photo/Thumbnails/show : Photo/Thumbnails, i64, mut Photo/OnScreen, mut Pool, Photo/Layout -> unit ! IO;
 Photo/Thumbnails/show thumbnails index on-screen pool layout = {
   switch thumbnails.places[index] {
     Untried = Photo/Window/draw on-screen thumbnails layout;
@@ -2921,10 +3175,11 @@ Keys/presses-away from to columns = {
 // that has not been shown, so `estimate` stands in for it.
 Pool/saves : Pool, i64, i64 -> i64;
 Pool/saves pool i estimate = {
-  pool.buffers[i].work-ns + switch pool.buffers[i].show-ns {
-    Known shown = shown;
-    Unknown = estimate;
-  }
+  pool.buffers[i].work-ns
+    + switch pool.buffers[i].show-ns {
+      Known shown = shown;
+      Unknown = estimate;
+    }
 }
 
 // The time that showing a picture took the last time a picture was shown, or 0 if none that is here was.
@@ -3152,7 +3407,7 @@ Keys/target key index columns count = {
 // all were tried, [2] and [3] the window size last reported.
 
 // The window size, once it has stopped changing.
-Log/window-size : i64, i64, mut array i64 4 -> unit ! IO + Console;
+Log/window-size : i64, i64, mut array i64 4 -> unit ! Console;
 Log/window-size width height logged = {
   if (width != logged[2]) || (height != logged[3]) {
     show "window {width}x{height}" console/put;
@@ -3163,7 +3418,7 @@ Log/window-size width height logged = {
 }
 
 // Every 250 thumbnails loaded.
-Log/thumbnails-loaded : Photo/Thumbnails, i64, mut array i64 4 -> unit ! IO + Console;
+Log/thumbnails-loaded : Photo/Thumbnails, i64, mut array i64 4 -> unit ! Console;
 Log/thumbnails-loaded thumbnails count logged = {
   loaded : i64 = varray/len thumbnails.slots;
   if ((loaded % 250) == 0) && (loaded != logged[0]) {
@@ -3174,7 +3429,7 @@ Log/thumbnails-loaded thumbnails count logged = {
 }
 
 // When every thumbnail has been tried.
-Log/thumbnails-tried : Photo/Thumbnails, i64, mut array i64 4 -> unit ! IO + Console;
+Log/thumbnails-tried : Photo/Thumbnails, i64, mut array i64 4 -> unit ! Console;
 Log/thumbnails-tried thumbnails count logged = {
   if logged[1] == 0 {
     show "thumbnails: all {count} tried, {varray/len thumbnails.slots} loaded, {count - varray/len thumbnails.slots} without a preview" console/put;
@@ -3404,7 +3659,7 @@ browse-loop list view scratch thumbnails pixels = {
 
   // What the log has said, for the `Log/` functions.
   mut logged : array i64 4 = array/repeat 0;
-  mut keys-held : bitset platform/Key = bitset/empty();
+  mut keys-held : bitset platform/Key = bitset/empty;
   mut state : Browse/State = Browse/State (index = 0, current = view, width = 800, height = 600, wanted = true, last-key = platform/Key/Down, tried = -1);
   loop {
     // Looked at once per pass; what the pass changes is set in `state` before it goes round.
@@ -3489,7 +3744,7 @@ browse-loop list view scratch thumbnails pixels = {
       Event platform/Event/FocusLost = {
         Console/put "window lost focus";
         console/endln();
-        set keys-held = bitset/empty();
+        set keys-held = bitset/empty;
       }
       Event platform/Event/Unknown = {}
     }
@@ -3584,13 +3839,14 @@ Args/is-option arg = Args/has-at arg 0 "--";
 
 Args/has-at : {a : i64, k : i64}. array u8 a, i64, array u8 k -> bool;
 Args/has-at {a, k} arg from part = {
-  ((from + k) <= a) && (loop 0 \i = {
-    if {
-      i == k = true;
-      arg[from + i] != part[i] = false;
-      else = loop (i + 1);
-    }
-  })
+  ((from + k) <= a)
+    && (loop 0 \i = {
+      if {
+        i == k = true;
+        arg[from + i] != part[i] = false;
+        else = loop (i + 1);
+      }
+    })
 }
 
 ////////////////////////////////////////////////////////////////////////////////
