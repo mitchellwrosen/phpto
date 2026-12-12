@@ -1,0 +1,2 @@
+u16/from-be-bytes : array u8 2 -> u16;
+u16/from-be-bytes b = u16/swap-bytes (u16/from-le-bytes b);

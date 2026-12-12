@@ -1,0 +1,81 @@
+// An event (internal)
+platform/_Event : type = extern (
+  kind : i32,
+  key : i32,
+  x : i32,
+  y : i32,
+);
+
+platform/Event : type = data ?(
+  | Click
+  | FocusLost
+  | None
+  | KeyDown (
+    key : platform/Key,
+    repeat : bool,
+  )
+  | KeyUp platform/Key
+  | MouseMove
+  | Resize (
+    height : i64,
+    width : i64,
+  )
+  | Quit
+  | Unknown
+);
+
+// A key press.
+platform/Key : type = data ?(
+  | Down
+  | Escape
+  | Left
+  | Right
+  | Space
+  | Up
+);
+
+// Decode a key press.
+platform/Key/from-int : i32 -> ?(None | Some platform/Key);
+platform/Key/from-int = switch {
+  1 = ?/Some platform/Key/Left;
+  2 = ?/Some platform/Key/Right;
+  3 = ?/Some platform/Key/Escape;
+  4 = ?/Some platform/Key/Space;
+  5 = ?/Some platform/Key/Up;
+  6 = ?/Some platform/Key/Down;
+  else = ?/None;
+}
+
+// Poll for an event.
+platform/Event/poll : unit -> ?(NoEvent | BadEvent | Event platform/Event) ! IO;
+platform/Event/poll _ = {
+  #bad = ?/BadEvent;
+
+  mut event : platform/_Event = platform/_Event (kind = 0, key = 0, x = 0, y = 0);
+  if platform/Event/_poll (mut event) == 0 {
+    ?/NoEvent
+  } else {
+    switch event.kind {
+      0 = ?/Event platform/Event/None;
+      1 = {
+        Some key = platform/Key/from-int event.key else #bad;
+        repeat : bool = event.x == 1;
+        ?/Event (platform/Event/KeyDown (key, repeat))
+      }
+      2 = {
+        Some key = platform/Key/from-int event.key else #bad;
+        ?/Event (platform/Event/KeyUp key)
+      }
+      3 = ?/Event platform/Event/MouseMove;
+      4 = ?/Event platform/Event/Click;
+      5 = ?/Event (platform/Event/Resize (height = cast i64 event.y, width = cast i64 event.x));
+      6 = ?/Event platform/Event/Quit;
+      7 = ?/Event platform/Event/FocusLost;
+      else = ?/BadEvent;
+    }
+  }
+}
+
+// Poll for an event (internal).
+platform/Event/_poll : mut platform/_Event -> i32 ! IO;
+platform/Event/_poll event = extern plat_poll_event (mut event);

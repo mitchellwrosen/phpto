@@ -1,0 +1,17 @@
+libc/CLOCK_UPTIME_RAW : known i32;
+libc/CLOCK_UPTIME_RAW = 8;
+
+libc/close : i32 -> i32 ! IO;
+libc/close fd = extern close fd;
+
+libc/clock_gettime_nsec_np : i32 -> u64 ! IO;
+libc/clock_gettime_nsec_np clock = extern clock_gettime_nsec_np clock;
+
+libc/open : {n : i64}. array u8 n, i32 -> i32 ! IO;
+libc/open path flags = extern open path flags ...;
+
+libc/pread : {n : i64}. i32, mut array u8 n, i64, i64 -> i64 ! IO;
+libc/pread {n} fd into count offset = extern pread fd into count offset;
+
+libc/write : {n : i64}. i32, array u8 n, i64 -> i64 ! IO;
+libc/write {n} fd bytes count = extern write fd bytes count;

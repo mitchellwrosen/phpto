@@ -1,0 +1,2 @@
+u8s/all-zero? : array u8 16 -> bool;
+u8s/all-zero? bytes = (u64/from-le-bytes bytes[0 for 8] | u64/from-le-bytes bytes[8 for 8]) == 0;

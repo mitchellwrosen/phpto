@@ -202,15 +202,14 @@ static Shown *g_previous[MAX_PLACEMENTS];
 static int g_previous_count;
 static unsigned g_epoch;
 
-int plat_upload(const unsigned char *rgb, int w, int h, int flags) {
+int plat_upload(const unsigned char *rgb, int w, int h) {
     if (w <= 0 || h <= 0)
         return 0;
     for (int slot = 0; slot < MAX_STICKERS; slot++) {
         if (g_stickers[slot].image != NULL)
             continue;
         CFIndex length = (CFIndex)w * h * 3;
-        CFDataRef data = flags == PLAT_UPLOAD_NO_COPY ? CFDataCreateWithBytesNoCopy(NULL, rgb, length, kCFAllocatorNull)
-                                                      : CFDataCreate(NULL, rgb, length);
+        CFDataRef data = CFDataCreate(NULL, rgb, length);
         g_stickers[slot].image = make_image(data, w, h);
         CFRelease(data);
         return slot + 1;

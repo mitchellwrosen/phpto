@@ -1,0 +1,119 @@
+// A filename, up to 4095 characters.
+file/Name : type = data varray u8 4095;
+
+// A file descriptor.
+file/Num : type = data i32;
+
+// A file's size and last-modified time.
+file/Stamp : type = data (
+  size : i64,
+  mtime : i64,
+);
+
+// Close a file, ignoring any errors.
+file/close : file/Num -> unit ! IO;
+file/close file = {
+  _ = libc/close file.data;
+}
+
+// Open a file.
+file/open : file/Name -> ?(Err | Ok file/Num) ! IO;
+file/open name = {
+  name0 : varray u8 4096 = file/Name/_to-c-name name;
+  fd : i32 = libc/open name0[0 ..] 0;
+  if fd < 0 { ?/Err } else { ?/Ok (file/Num fd) }
+}
+
+// Read an entire file.
+file/read : {n : i64}. file/Num, mut varray u8 n -> ?(Err | FileTooBig | Ok) ! IO;
+file/read {n} file out = {
+  // One more than fits, to tell a file that is too big from one that just fits.
+  count : i64 = (n - varray/len out) + 1;
+  switch file/read-up-to file count (mut out) {
+    Ok _ = ?/Ok;
+    Err = ?/Err;
+    FileTooBig = ?/FileTooBig;
+  }
+}
+
+// Read a part of a file.
+file/read-part : {n : i64}. file/Num, (offset : i64, count : i64), mut varray u8 n -> ?(Err | FileTooBig | FileTooSmall | Ok) ! IO;
+file/read-part {n} file range out = {
+  start : i64 = varray/len out;
+  switch file/_read-part-up-to file range (mut out) {
+    Ok added = {
+      if added == range.count {
+        ?/Ok
+      } else {
+        varray/truncate! (mut out) start;
+        ?/FileTooSmall
+      }
+    }
+    Err = ?/Err;
+    FileTooBig = ?/FileTooBig;
+  }
+}
+
+// Read a file, up to the given number of bytes.
+file/read-up-to : {n : i64}. file/Num, i64, mut varray u8 n -> ?(Err | FileTooBig | Ok i64) ! IO;
+file/read-up-to file count out = file/_read-part-up-to file (offset = 0, count) (mut out);
+
+// The stamp of a file, or none if there is no such file.
+file/stamp : file/Name -> ?(None | Ok file/Stamp) ! IO;
+file/stamp name = {
+  name0 : varray u8 4096 = file/Name/_to-c-name name;
+  mut out : array i64 2 = array/repeat 0;
+  found : i32 = plat/file-stamp name0[0 ..] (mut out);
+  if found == 0 { ?/None } else { ?/Ok (file/Stamp (size = out[0], mtime = out[1])) }
+}
+
+// Make a filename from a byte array.
+file/Name/from-bytes : {n : i64}. array u8 n -> ?(TooLong | Ok file/Name);
+file/Name/from-bytes {n} bytes = {
+  if n <= 4095 {
+    mut name : varray u8 4095 = varray/empty();
+    varray/append! (mut name) bytes;
+    ?/Ok (file/Name name)
+  } else {
+    ?/TooLong
+  }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// internal
+
+// Read a part of a file, allowing short reads.
+file/_read-part-up-to : {n : i64}. file/Num, (offset : i64, count : i64), mut varray u8 n -> ?(Err | FileTooBig | Ok i64) ! IO;
+file/_read-part-up-to {n} file (offset, count) out = {
+  start : i64 = varray/len out;
+  mut chunk : array u8 65_536 = array/repeat 0;
+  loop #done 0i64 \added = {
+    remaining : i64 = count - added;
+    if remaining <= 0 {
+      #done (?/Ok added);
+    }
+    want : i64 = if remaining < 65_536 { remaining } else { 65_536 };
+    num-bytes : i64 = libc/pread file.data (mut chunk) want (offset + added);
+    if {
+      num-bytes == 0 = #done (?/Ok added);
+      num-bytes < 0 = {
+        varray/truncate! (mut out) start;
+        #done ?/Err;
+      }
+      num-bytes > (n - varray/len out) = {
+        varray/truncate! (mut out) start;
+        #done ?/FileTooBig;
+      }
+    }
+    varray/append! (mut out) chunk[0 ..< num-bytes];
+    loop (added + num-bytes);
+  }
+}
+
+file/Name/_to-c-name : file/Name -> varray u8 4096;
+file/Name/_to-c-name name = {
+  mut name0 : varray u8 4096 = varray/empty();
+  varray/append! (mut name0) name.data[0 ..];
+  varray/push! (mut name0) 0;
+  name0
+}
