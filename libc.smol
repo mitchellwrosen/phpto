@@ -7,6 +7,9 @@ libc/close fd = extern close fd;
 libc/clock_gettime_nsec_np : i32 -> u64 ! IO;
 libc/clock_gettime_nsec_np clock = extern clock_gettime_nsec_np clock;
 
+libc/memcpy : {n : i64}. mut array u8 n, u64, i64 -> u64 ! IO;
+libc/memcpy into from count = extern memcpy into from count;
+
 libc/open : {n : i64}. array u8 n, i32 -> i32 ! IO;
 libc/open path flags = extern open path flags ...;
 
@@ -15,3 +18,17 @@ libc/pread {n} fd into count offset = extern pread fd into count offset;
 
 libc/write : {n : i64}. i32, array u8 n, i64 -> i64 ! IO;
 libc/write {n} fd bytes count = extern write fd bytes count;
+
+libc/usleep : u32 -> i32 ! IO;
+libc/usleep microseconds = extern usleep microseconds;
+
+// The directory calls are the 64-bit-inode ones of macOS: a directory entry there has its length of name at byte 18 (2
+// bytes), its type at byte 20 (8 is a regular file) and its name at byte 21.
+libc/opendir : {n : i64}. array u8 n -> u64 ! IO;
+libc/opendir path = extern opendir$INODE64 path;
+
+libc/readdir : u64 -> u64 ! IO;
+libc/readdir directory = extern readdir$INODE64 directory;
+
+libc/closedir : u64 -> i32 ! IO;
+libc/closedir directory = extern closedir directory;

@@ -388,6 +388,37 @@ Jpeg/Header/parse {n} bytes = {
   }
 }
 
+// `clean` gets the bytes of `raw` as they are up to `start`, and then the data from there with the byte stuffing (FF 00 for a data byte of FF) taken out,
+// up to the first marker that is not a restart marker (FF D0 to FF D7, which stay, as they are), and then 64 zero bytes.
+Jpeg/unstuff : {n : i64}. array u8 n, i64, mut varray u8 16_777_216 -> unit;
+Jpeg/unstuff raw start clean = {
+  varray/clear (mut clean);
+  varray/append! (mut clean) raw[0 ..< start];
+  loop start \read = {
+    switch u8s/find raw[read ..] 0xFF {
+      None = varray/append! (mut clean) raw[read ..];
+      Some found = {
+        at : i64 = read + found;
+        varray/append! (mut clean) raw[read ..< at];
+        if (at + 1) < array/len raw {
+          marker : u8 = raw[at + 1];
+          if marker == 0x00 {
+            varray/push! (mut clean) 0xFF;
+            loop (at + 2);
+          }
+          if (marker >= 0xD0) && (marker <= 0xD7) {
+            varray/append! (mut clean) raw[at ..< (at + 2)];
+            loop (at + 2);
+          }
+        }
+      }
+    }
+  }
+  for (0i64 ..< 64) \_ = {
+    varray/push! (mut clean) 0;
+  }
+}
+
 // `buffer` holds the next bits of the data, the next one at the top; `bits-left` of them are real.
 Jpeg/Bits : type = data (
   pos : i64,

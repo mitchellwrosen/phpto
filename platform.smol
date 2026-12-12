@@ -79,3 +79,79 @@ platform/Event/poll _ = {
 // Poll for an event (internal).
 platform/Event/_poll : mut platform/_Event -> i32 ! IO;
 platform/Event/_poll event = extern plat_poll_event (mut event);
+
+plat/open-window : {n : i64}. i32, i32, array u8 n -> unit ! IO;
+plat/open-window {n} w h title = extern plat_open_window w h title;
+
+plat/poll-event : mut array i32 4 -> i32 ! IO;
+plat/poll-event event = extern plat_poll_event event;
+
+// Whether any arrow key is down, given which keys are, by key code.
+Keys/arrow-down : bitset platform/Key -> bool;
+Keys/arrow-down held = {
+  ((held
+    & bitset/of [
+      platform/Key/Left,
+      platform/Key/Right,
+      platform/Key/Up,
+      platform/Key/Down,
+    ])
+    == bitset/empty)
+    == false
+}
+
+// A sticker is a picture the platform keeps: `plat/upload` copies the pixels. The number 0 is no sticker. The array of `plat/draw` is a list of
+// entries of six numbers each: the sticker, x, y, width and height in points from the top-left, and the filter (0 is
+// smooth, 1 is nearest), of which the first `count` count.
+plat/upload : {n : i64}. array u8 n, i32, i32 -> i32 ! IO;
+plat/upload {n} rgb w h = extern plat_upload rgb w h;
+
+plat/discard : i32 -> unit ! IO;
+plat/discard sticker = extern plat_discard sticker;
+
+plat/draw : {n : i64}. array i32 n, i32 -> unit ! IO;
+plat/draw {n} entries count = extern plat_draw entries count;
+
+// If `path` is a directory, writes the names of its regular files into `out`, each followed by a 0, and returns how many
+// bytes that is, or -1 if it is not a directory or the names do not fit.
+plat/list-dir : {n : i64, m : i64}. array u8 n, mut varray u8 m -> i64 ! IO;
+plat/list-dir {n, m} path out = {
+  #done x = x;
+
+  mut path-zero : varray u8 4096 = varray/empty();
+  if n >= 4096 {
+    #done -1;
+  }
+  varray/append! (mut path-zero) path;
+  varray/push! (mut path-zero) 0;
+
+  directory : u64 = libc/opendir path-zero[0 ..];
+  if directory == 0 {
+    #done -1;
+  }
+  loop 0i64 \used = {
+    entry : u64 = libc/readdir directory;
+    if entry == 0 {
+      _ = libc/closedir directory;
+      #done used;
+    }
+    mut header : array u8 24 = array/repeat 0;
+    _ = libc/memcpy (mut header) entry 21;
+    name-len : i64 = cast i64 header[18] + (cast i64 header[19] * 256);
+    if header[20] != 8 {
+      loop used;
+    }
+    if (used + name-len + 1) > m {
+      _ = libc/closedir directory;
+      #done -1;
+    }
+    mut name : array u8 256 = array/repeat 0;
+    _ = libc/memcpy (mut name) (entry + 21) name-len;
+    varray/append! (mut out) name[0 ..< name-len];
+    varray/push! (mut out) 0;
+    loop (used + name-len + 1);
+  }
+}
+
+plat/file-stamp : {n : i64}. array u8 n, mut array i64 2 -> i32 ! IO;
+plat/file-stamp path out = extern plat_file_stamp path out;

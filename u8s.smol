@@ -1,2 +1,17 @@
 u8s/all-zero? : array u8 16 -> bool;
 u8s/all-zero? bytes = (u64/from-le-bytes bytes[0 for 8] | u64/from-le-bytes bytes[8 for 8]) == 0;
+
+u8s/has-suffix-ignoring-case : {n : i64, m : i64}. array u8 n, array u8 m -> bool;
+u8s/has-suffix-ignoring-case word suffix = {
+  #done x = x;
+
+  start : i64 = array/len word - array/len suffix;
+  if start < 0 {
+    #done false;
+  }
+  along (0 ..< array/len suffix) \i = {
+    if (word[start + i] | 32) != suffix[i] {
+      #done false;
+    }
+  } else true
+}
