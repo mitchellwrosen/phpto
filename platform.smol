@@ -86,6 +86,14 @@ plat/open-window {n} w h title = extern plat_open_window w h title;
 plat/poll-event : mut array i32 4 -> i32 ! IO;
 plat/poll-event event = extern plat_poll_event event;
 
+// Waits until an event is pending, or `plat/wake` is called, or that many milliseconds have passed.
+plat/wait : i32 -> unit ! IO;
+plat/wait timeout-ms = extern plat_wait timeout-ms;
+
+// Ends a `plat/wait`, from any thread.
+plat/wake : unit -> unit ! IO;
+plat/wake _ = extern plat_wake;
+
 // Whether any arrow key is down, given which keys are, by key code.
 Keys/arrow-down : bitset platform/Key -> bool;
 Keys/arrow-down held = {

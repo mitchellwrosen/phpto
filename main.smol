@@ -389,10 +389,11 @@ Pipe/Request : type = data (
 );
 
 Pipe : type = data (
+  bell : atomic u32,
   // The number of the latest job, 0 before the first; the highest that is cancelled; and one that says to stop.
   generation : atomic i64,
   cancel : atomic i64,
-  quit : atomic i64,
+  quit : atomic bool,
   // How A got on with reading the photo of the latest job: 0 while it has not got far enough, 1 if all is well, and
   // otherwise `Photo/Error/code` of what went wrong. And, if all is well, how large the picture is.
   status : atomic i64,
@@ -417,14 +418,70 @@ Pipe : type = data (
   t-wait : atomic i64,
   c-busy : atomic i64,
   c-wait : atomic i64,
-  request : locked Pipe/Request,
-  info : locked ?(None | Ok Pipe/Info),
-  slots : array (locked Jpeg/Slot) 4,
-  strips : array (locked Pipe/Strip) 4,
+  request : spinlock Pipe/Request,
+  info : spinlock ?(None | Ok Pipe/Info),
+  slots : array (spinlock Jpeg/Slot) 4,
+  strips : array (spinlock Pipe/Strip) 4,
 );
 
 Pipe/new : unit -> Pipe;
-Pipe/new _ = Pipe (generation = atomic/new 0, cancel = atomic/new 0, quit = atomic/new 0, status = atomic/new 0, width = atomic/new 0, height = atomic/new 0, a-done = atomic/new 0, t-done = atomic/new 0, c-done = atomic/new 0, slotted = atomic/new 0, unslotted = atomic/new 0, stripped = atomic/new 0, unstripped = atomic/new 0, a-setup = atomic/new 0, a-busy = atomic/new 0, a-wait = atomic/new 0, t-busy = atomic/new 0, t-wait = atomic/new 0, c-busy = atomic/new 0, c-wait = atomic/new 0, request = lock/new (Pipe/Request (name = file/Name varray/empty(), view = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full), buffer = 0)), info = lock/new ?/None, slots = array/from (\_ = lock/new Jpeg/Slot/empty()), strips = array/from (\_ = lock/new (Pipe/Strip (planes = array/repeat varray/empty()))));
+Pipe/new _ = {
+  Pipe (
+    bell = atomic/new 0,
+    generation = atomic/new 0,
+    cancel = atomic/new 0,
+    quit = atomic/new false,
+    status = atomic/new 0,
+    width = atomic/new 0,
+    height = atomic/new 0,
+    a-done = atomic/new 0,
+    t-done = atomic/new 0,
+    c-done = atomic/new 0,
+    slotted = atomic/new 0,
+    unslotted = atomic/new 0,
+    stripped = atomic/new 0,
+    unstripped = atomic/new 0,
+    a-setup = atomic/new 0,
+    a-busy = atomic/new 0,
+    a-wait = atomic/new 0,
+    t-busy = atomic/new 0,
+    t-wait = atomic/new 0,
+    c-busy = atomic/new 0,
+    c-wait = atomic/new 0,
+    request = spinlock/new (Pipe/Request (
+      name = file/Name varray/empty(),
+      view = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full),
+      buffer = 0,
+    )),
+    info = spinlock/new ?/None,
+    slots = array/from (\_ = spinlock/new Jpeg/Slot/empty()),
+    strips = array/from (\_ = spinlock/new (Pipe/Strip (planes = array/repeat varray/empty()))),
+  )
+}
+
+Pipe/ring : Pipe -> unit ! IO;
+Pipe/ring pipe = {
+  _ = atomic/add% pipe.bell 1;
+  atomic/wake-all pipe.bell;
+}
+
+Pipe/set-done : Pipe, atomic i64, i64 -> unit ! IO;
+Pipe/set-done pipe done g = {
+  atomic/write done g;
+  Pipe/ring pipe;
+}
+
+Pipe/set-status : Pipe, i64 -> unit ! IO;
+Pipe/set-status pipe status = {
+  atomic/write pipe.status status;
+  Pipe/ring pipe;
+}
+
+Pipe/quit : Pipe -> unit ! IO;
+Pipe/quit pipe = {
+  atomic/write pipe.quit true;
+  Pipe/ring pipe;
+}
 
 Photo/Error/code : Photo/Error -> i64;
 Photo/Error/code = switch {
@@ -477,28 +534,14 @@ Photo/Error/from-code code = {
 // The request, waiting for the lock if another thread has it, which none keeps for long.
 Pipe/read-request : Pipe -> Pipe/Request ! IO;
 Pipe/read-request pipe = {
-  loop {
-    switch lock/try pipe.request (\(mut cell) = cell) {
-      None = loop;
-      Some request = request;
-    }
-  }
+  spinlock/take pipe.request (\(mut cell) = cell)
 }
 
 // The info of the job, waiting for the lock if another thread has it.
 Pipe/read-info : Pipe -> Pipe/Info ! IO;
 Pipe/read-info pipe = {
-  loop {
-    switch lock/try pipe.info (\(mut cell) = cell) {
-      None = loop;
-      Some taken = {
-        switch taken {
-          None = loop;
-          Ok info = info;
-        }
-      }
-    }
-  }
+  Ok info = spinlock/take pipe.info (\(mut cell) = cell) else bug "the info is not there";
+  info
 }
 
 Pipe/now : unit -> i64 ! IO;
@@ -511,7 +554,7 @@ Pipe/add-since counter since = {
 }
 
 Pipe/cancelled : Pipe, i64 -> bool ! IO;
-Pipe/cancelled pipe g = atomic/read pipe.cancel >= g;
+Pipe/cancelled pipe g = atomic/read pipe.cancel == g;
 
 // Waits until `counter` is more than `than`, which is true, or the job is cancelled, which is false.
 Pipe/wait-more : Pipe, i64, atomic i64, i64 -> bool ! IO;
@@ -551,18 +594,18 @@ Pipe/wait-room pipe g counter behind = {
 Pipe/read : Pipe, mut Photo/Scratch -> unit ! IO;
 Pipe/read pipe scratch = {
   mut seen : i64 = 0;
-  loop {
-    if atomic/read pipe.quit == 0 {
-      g : i64 = atomic/read pipe.generation;
-      if g != seen {
-        set seen = g;
-        Pipe/read-job pipe g (mut scratch);
-        atomic/write pipe.a-done g;
-      } else {
-        _ = libc/usleep 20;
-      }
-      loop;
+  loop #done {
+    bell : u32 = atomic/read pipe.bell;
+    if atomic/read pipe.quit { #done; }
+    g : i64 = atomic/read pipe.generation;
+    if g != seen {
+      set seen = g;
+      Pipe/read-job pipe g (mut scratch);
+      Pipe/set-done pipe pipe.a-done g;
+    } else {
+      atomic/sleep pipe.bell bell;
     }
+    loop;
   }
 }
 
@@ -570,9 +613,9 @@ Pipe/read pipe scratch = {
 Pipe/read-job : Pipe, i64, mut Photo/Scratch -> unit ! IO;
 Pipe/read-job pipe g scratch = {
   #fail reason = {
-    atomic/write pipe.t-done g;
-    atomic/write pipe.c-done g;
-    atomic/write pipe.status (Photo/Error/code reason);
+    Pipe/set-done pipe pipe.t-done g;
+    Pipe/set-done pipe pipe.c-done g;
+    Pipe/set-status pipe (Photo/Error/code reason);
   }
   begin : i64 = Pipe/now();
   request : Pipe/Request = Pipe/read-request pipe;
@@ -581,17 +624,12 @@ Pipe/read-job pipe g scratch = {
   Ok started = Jpeg/decode-start jpeg (mut scratch.planes) else TooBig = #fail Photo/Error/TooBig;
   mut decoding : Jpeg/Decoding = started;
   rows : i64 = decoding.units-down;
-  loop {
-    switch lock/try pipe.info (\(mut cell) = {
-      set cell = ?/Ok (Pipe/Info (jpeg, colors, rows));
-    }) {
-      None = loop;
-      Some = {}
-    }
-  }
+  spinlock/take pipe.info (\(mut cell) = {
+    set cell = ?/Ok (Pipe/Info (jpeg, colors, rows));
+  });
   atomic/write pipe.width colors.width;
   atomic/write pipe.height (cast i64 jpeg.height);
-  atomic/write pipe.status 1;
+  Pipe/set-status pipe 1;
   Pipe/add-since pipe.a-setup begin;
   mut row : i64 = 0;
   loop {
@@ -600,7 +638,7 @@ Pipe/read-job pipe g scratch = {
       if Pipe/wait-room pipe g pipe.slotted pipe.unslotted {
         Pipe/add-since pipe.a-wait since;
         got : i64 = Pipe/now();
-        Some = lock/try pipe.slots[row % 4] (\(mut slot) = {
+        Some = spinlock/try-take pipe.slots[row % 4] (\(mut slot) = {
           Jpeg/read-unit-row jpeg scratch.clean[0 ..] (mut decoding.reader) (mut decoding.dc-predictions) (mut slot) row;
         }) else None = bug "the slot is taken";
         Pipe/add-since pipe.a-busy got;
@@ -616,19 +654,19 @@ Pipe/read-job pipe g scratch = {
 Pipe/transform : Pipe -> unit ! IO;
 Pipe/transform pipe = {
   mut seen : i64 = 0;
-  loop {
-    if atomic/read pipe.quit == 0 {
-      g : i64 = atomic/read pipe.generation;
-      // The info is there once A has got that far.
-      if (g != seen) && (atomic/read pipe.status == 1) {
-        set seen = g;
-        Pipe/transform-job pipe g;
-        atomic/write pipe.t-done g;
-      } else {
-        _ = libc/usleep 20;
-      }
-      loop;
+  loop #done {
+    bell : u32 = atomic/read pipe.bell;
+    if atomic/read pipe.quit { #done; }
+    g : i64 = atomic/read pipe.generation;
+    // The info is there once A has got that far.
+    if (g != seen) && (atomic/read pipe.status == 1) {
+      set seen = g;
+      Pipe/transform-job pipe g;
+      Pipe/set-done pipe pipe.t-done g;
+    } else {
+      atomic/sleep pipe.bell bell;
     }
+    loop;
   }
 }
 
@@ -645,8 +683,8 @@ Pipe/transform-job pipe g = {
         if Pipe/wait-room pipe g pipe.stripped pipe.unstripped {
           Pipe/add-since pipe.t-wait since;
           got : i64 = Pipe/now();
-          Some = lock/try pipe.slots[row % 4] (\(mut slot) = {
-            Some = lock/try pipe.strips[row % 4] (\(mut strip) = {
+          Some = spinlock/try-take pipe.slots[row % 4] (\(mut slot) = {
+            Some = spinlock/try-take pipe.strips[row % 4] (\(mut strip) = {
               for (0i64 ..< 3) \c = {
                 Plane/ensure (mut strip.planes[c]) needed;
               }
@@ -665,35 +703,29 @@ Pipe/transform-job pipe g = {
 }
 
 // Thread C: turns each strip into RGB.
-Pipe/colour : Pipe, Pixels -> unit ! IO;
-Pipe/colour pipe pixels = {
+Pipe/color : Pipe, Pixels -> unit ! IO;
+Pipe/color pipe pixels = {
   mut seen : i64 = 0;
-  loop {
-    if atomic/read pipe.quit == 0 {
-      g : i64 = atomic/read pipe.generation;
-      if (g != seen) && (atomic/read pipe.status == 1) {
-        set seen = g;
-        request : Pipe/Request = Pipe/read-request pipe;
-        loop {
-          switch lock/try pixels.cells[request.buffer] (\(mut rgb) = Pipe/colour-job pipe g (mut rgb)) {
-            None = {
-              _ = libc/usleep 20;
-              loop;
-            }
-            Some = {}
-          }
-        }
-        atomic/write pipe.c-done g;
-      } else {
-        _ = libc/usleep 20;
-      }
-      loop;
+  loop #done {
+    bell : u32 = atomic/read pipe.bell;
+    if atomic/read pipe.quit { #done; }
+    g : i64 = atomic/read pipe.generation;
+    if (g != seen) && (atomic/read pipe.status == 1) {
+      set seen = g;
+      request : Pipe/Request = Pipe/read-request pipe;
+      sleeplock/take pixels.cells[request.buffer] (\(mut rgb) = Pipe/color-job pipe g (mut rgb));
+      Pipe/set-done pipe pipe.c-done g;
+      // The main thread may be waiting for events, and this is one it wants.
+      plat/wake();
+    } else {
+      atomic/sleep pipe.bell bell;
     }
+    loop;
   }
 }
 
-Pipe/colour-job : Pipe, i64, mut varray u8 83_886_080 -> unit ! IO;
-Pipe/colour-job pipe g rgb = {
+Pipe/color-job : Pipe, i64, mut varray u8 83_886_080 -> unit ! IO;
+Pipe/color-job pipe g rgb = {
   info : Pipe/Info = Pipe/read-info pipe;
   jpeg : Jpeg/Header = info.jpeg;
   colors : Jpeg/Colors = info.colors;
@@ -709,7 +741,7 @@ Pipe/colour-job pipe g rgb = {
         got : i64 = Pipe/now();
         first : i64 = row * unit-height;
         end : i64 = if (first + unit-height) < height { first + unit-height } else { height };
-        Some = lock/try pipe.strips[row % 4] (\(mut strip) = {
+        Some = spinlock/try-take pipe.strips[row % 4] (\(mut strip) = {
           Jpeg/to-rgb jpeg colors strip.planes (mut rgb) first end;
         }) else None = bug "the strip is taken";
         Pipe/add-since pipe.c-busy got;
@@ -725,14 +757,14 @@ Pipe/colour-job pipe g rgb = {
 // spent its time on, in milliseconds.
 Pipe/bench : file/Name, mut Photo/Scratch -> unit ! IO + Timer + Console;
 Pipe/bench name scratch = {
-  pixels : Pixels = Pixels (cells = array/from (\_ = lock/new varray/empty()), pipe = Pipe/new());
+  pixels : Pixels = Pixels (cells = array/from (\_ = sleeplock/new varray/empty()), pipe = Pipe/new());
   mut reading : Photo/Scratch = Photo/Scratch (jpeg-bytes = varray/empty(), clean = varray/empty(), planes = array/repeat varray/empty());
   mut jobs : varray Photo/Job 1 = varray/empty();
   view : Photo/View = Photo/View (source = Photo/Source/Whole, quality = Photo/Quality/Full);
   join-threads {
     spawn-thread Pipe/read pixels.pipe (mut reading);
     spawn-thread Pipe/transform pixels.pipe;
-    spawn-thread Pipe/colour pixels.pipe pixels;
+    spawn-thread Pipe/color pixels.pipe pixels;
     loop 1i64 \n = {
       if n <= 10 {
         Timer/start();
@@ -756,7 +788,7 @@ Pipe/bench name scratch = {
         }
       }
     }
-    atomic/write pixels.pipe.quit 1;
+    Pipe/quit pixels.pipe;
   }
 }
 
@@ -765,11 +797,13 @@ Pipe/cancel : Pipe -> unit ! IO;
 Pipe/cancel pipe = {
   g : i64 = atomic/read pipe.generation;
   atomic/write pipe.cancel g;
+  Pipe/ring pipe;
   loop {
+    bell : u32 = atomic/read pipe.bell;
     if (atomic/read pipe.a-done != g)
       || (atomic/read pipe.t-done != g)
       || (atomic/read pipe.c-done != g) {
-      _ = libc/usleep 20;
+      atomic/sleep pipe.bell bell;
       loop;
     }
   }
@@ -792,7 +826,14 @@ Photo/Progress : type {
 // Starts rendering the photo in the file `filename` into pool buffer `i`'s pixels, as `view` says, and drops the job that
 // was in `jobs`. Of the views, only the full-size ones are left unfinished, and the job is in `jobs` for
 // `Photo/Job/step-in`; the others are rendered at once.
-Photo/Job/start-in : file/Name, Photo/View, mut Photo/Scratch, Pixels, i64, mut varray Photo/Job 1 -> ?(Failed Photo/Error | Ok Photo/Progress) ! IO + Timer;
+Photo/Job/start-in :
+  file/Name,
+  Photo/View,
+  mut Photo/Scratch,
+  Pixels,
+  i64,
+  mut varray Photo/Job 1,
+  -> ?(Failed Photo/Error | Ok Photo/Progress) ! IO + Timer;
 Photo/Job/start-in filename view scratch pixels i jobs = {
   #done x = x;
 
@@ -813,19 +854,16 @@ Photo/Job/start-in filename view scratch pixels i jobs = {
     atomic/write pixels.pipe.t-wait 0;
     atomic/write pixels.pipe.c-busy 0;
     atomic/write pixels.pipe.c-wait 0;
-    loop {
-      switch lock/try pixels.pipe.request (\(mut cell) = {
-        set cell = Pipe/Request (name = filename, view, buffer = i);
-      }) {
-        None = loop;
-        Some = {}
-      }
-    }
+    spinlock/take pixels.pipe.request (\(mut cell) = {
+      set cell = Pipe/Request (name = filename, view, buffer = i);
+    });
     atomic/write pixels.pipe.generation g;
+    Pipe/ring pixels.pipe;
     // A tells whether the file is good, which does not take long.
     loop {
+      bell : u32 = atomic/read pixels.pipe.bell;
       if atomic/read pixels.pipe.status == 0 {
-        _ = libc/usleep 20;
+        atomic/sleep pixels.pipe.bell bell;
         loop;
       }
     }
@@ -833,10 +871,22 @@ Photo/Job/start-in filename view scratch pixels i jobs = {
     if status != 1 {
       #done (?/Failed (Photo/Error/from-code status));
     }
-    varray/push! (mut jobs) (Photo/Job (number = g, width = atomic/read pixels.pipe.width, height = atomic/read pixels.pipe.height, started = begin));
+    varray/push! (mut jobs) (Photo/Job (
+      number = g,
+      width = atomic/read pixels.pipe.width,
+      height = atomic/read pixels.pipe.height,
+      started = begin,
+    ));
     ?/Ok Photo/Progress/Running
   } else {
-    Some started = lock/try pixels.cells[i] (\(mut rgb) = Photo/Job/render filename view (mut scratch) (mut rgb) begin) else None = bug "the pixels are in use";
+    Some started = sleeplock/try-take pixels.cells[i] (\(mut rgb) = {
+      Photo/Job/render
+        filename
+        view
+        (mut scratch)
+        (mut rgb)
+        begin
+    }) else None = bug "the pixels are in use";
     started
   }
 }
@@ -863,7 +913,8 @@ Photo/Job/step-in pixels jobs = {
     varray/clear (mut jobs);
     Photo/Progress/Finished picture
   } else {
-    _ = libc/usleep 100;
+    // The job's end wakes this, as does an event; the timeout is only for safety.
+    plat/wait 100;
     Photo/Progress/Running
   }
 }
@@ -887,7 +938,7 @@ Photo/Colors/make : unit -> Photo/Colors ! IO;
 Photo/Colors/make _ = Photo/Colors (background = Photo/Colors/grey 24, untried = Photo/Colors/grey 44, absent = Photo/Colors/grey 70, outline = Photo/Colors/grey 230);
 
 // What is in the window apart from the thumbnails: the picture above the grid, as a sticker (0 is none) and its size
-// in pixels, and the colours. If the picture is one of the pool's, `buffer` is which, and the pool owns the sticker; if
+// in pixels, and the colors. If the picture is one of the pool's, `buffer` is which, and the pool owns the sticker; if
 // not, it is -1 and the sticker is this one's to let go of.
 Photo/OnScreen : type = data (
   sticker : i32,
@@ -1047,7 +1098,7 @@ Photo/OnScreen/show-buffer on-screen pool pixels i width height thumbnails layou
   previous : i32 = on-screen.sticker;
   previous-buffer : i64 = on-screen.buffer;
   colors : Photo/Colors = on-screen.colors;
-  Some sticker = lock/try pixels.cells[i] (\(mut rgb) = plat/upload rgb[0 ..< ((width * height) * 3)] (cast! i32 width) (cast! i32 height)) else None = bug "the pixels are in use";
+  Some sticker = sleeplock/try-take pixels.cells[i] (\(mut rgb) = plat/upload rgb[0 ..< ((width * height) * 3)] (cast! i32 width) (cast! i32 height)) else None = bug "the pixels are in use";
   set pool.buffers[i].sticker = sticker;
   set pool.buffers[i].width = width;
   set pool.buffers[i].height = height;
@@ -1375,7 +1426,7 @@ Pool/Role : type = data ?(
 // The pixels of the pool's pictures, one buffer for each of the pool's. Each is in a lock, as threads work on them, and apart
 // from the pool's bookkeeping, which the main thread changes meanwhile.
 Pixels : type = data (
-  cells : array (locked (varray u8 83_886_080)) 6,
+  cells : array (sleeplock (varray u8 83_886_080)) 6,
   // The threads that fill them.
   pipe : Pipe,
 );
@@ -1680,7 +1731,7 @@ Pool/prefetch-take pool selected columns expected = {
 // a sticker for it, without having been shown.
 Pool/finish-prefetch : mut Pool, Pixels, i64, i64, i64, i64 -> unit ! IO + Console;
 Pool/finish-prefetch pool pixels i work-ns width height = {
-  Some sticker = lock/try pixels.cells[i] (\(mut rgb) = plat/upload rgb[0 ..< ((width * height) * 3)] (cast! i32 width) (cast! i32 height)) else None = bug "the pixels are in use";
+  Some sticker = sleeplock/try-take pixels.cells[i] (\(mut rgb) = plat/upload rgb[0 ..< ((width * height) * 3)] (cast! i32 width) (cast! i32 height)) else None = bug "the pixels are in use";
   set pool.buffers[i].sticker = sticker;
   set pool.buffers[i].width = width;
   set pool.buffers[i].height = height;
@@ -1947,16 +1998,16 @@ Browse/start-prefetch list state scratch pool pixels jobs = {
 // one being rendered: each is in a buffer of the pool, and a buffer is only rendered into while it is free.
 browse : Photo/List, Photo/View, mut Photo/Scratch, mut Photo/Thumbnails -> ?(Failed Photo/Error | Ok) ! IO + Timer + Console;
 browse list view scratch thumbnails = {
-  pixels : Pixels = Pixels (cells = array/from (\_ = lock/new varray/empty()), pipe = Pipe/new());
+  pixels : Pixels = Pixels (cells = array/from (\_ = sleeplock/new varray/empty()), pipe = Pipe/new());
   // The scratch of the thread that reads the files of full-size photos.
   mut reading : Photo/Scratch = Photo/Scratch (jpeg-bytes = varray/empty(), clean = varray/empty(), planes = array/repeat varray/empty());
   mut outcome : ?(Failed Photo/Error | Ok) = ?/Ok;
   join-threads {
     spawn-thread Pipe/read pixels.pipe (mut reading);
     spawn-thread Pipe/transform pixels.pipe;
-    spawn-thread Pipe/colour pixels.pipe pixels;
+    spawn-thread Pipe/color pixels.pipe pixels;
     set outcome = browse-loop list view (mut scratch) (mut thumbnails) pixels;
-    atomic/write pixels.pipe.quit 1;
+    Pipe/quit pixels.pipe;
   }
   outcome
 }
@@ -2045,7 +2096,7 @@ browse-loop list view scratch thumbnails pixels = {
           loop;
         }
         Log/thumbnails-tried thumbnails count (mut logged);
-        _ = libc/usleep 10_000;
+        plat/wait 1000;
       }
       Event (platform/Event/Resize window) = {
         // The picture is fitted to the window here, and the grid is laid out again.
@@ -2055,9 +2106,7 @@ browse-loop list view scratch thumbnails pixels = {
       }
       Event platform/Event/None = {}
       Event (platform/Event/KeyDown (key, repeat)) = {
-        if key == platform/Key/Escape {
-          #quit;
-        }
+        if key == platform/Key/Escape { #quit; }
         if Keys/moves key repeat {
           Browse/key-down list key (mut state) (mut scratch) (mut thumbnails) (mut on-screen) (mut pool) pixels (mut jobs) (mut keys-held);
         }

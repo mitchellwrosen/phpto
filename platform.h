@@ -34,6 +34,13 @@ void plat_open_window(int w, int h, const char *title);
 // Returns 1 and fills *out if an event was pending, else 0. Never blocks.
 int plat_poll_event(PlatEvent *out);
 
+// Blocks until an event is pending (which it leaves for `plat_poll_event`), or `plat_wake` has been called, or
+// `timeout_ms` has passed. A `plat_wake` that comes before the wait makes it return at once.
+void plat_wait(int timeout_ms);
+
+// Makes `plat_wait` return. It can be called from any thread, and before the window is open, when it does nothing.
+void plat_wake(void);
+
 // ---- Stickers: pixels are handed over once, and the window is described by a list. ----
 //
 // Positions and sizes are in points, with the origin at the top-left of the window and y growing downwards (as for

@@ -16,10 +16,12 @@ static int g_last_w;
 @implementation PlatDelegate
 - (BOOL)windowShouldClose:(id)sender {
     g_quit_requested = YES;
+    plat_wake();
     return NO;
 }
 - (void)windowDidResignKey:(NSNotification *)notification {
     g_focus_lost = YES;
+    plat_wake();
 }
 @end
 
@@ -153,6 +155,33 @@ int plat_poll_event(PlatEvent *out) {
         return 1;
     }
     return 0;
+}
+
+// Waits for something to look at: it returns when an event is pending, when `plat_wake` has been called (even before
+// this), or after `timeout_ms`. The event is left where it is, for `plat_poll_event`.
+void plat_wait(int timeout_ms) {
+    if (g_quit_requested || g_focus_lost)
+        return;
+    [NSApp nextEventMatchingMask:NSEventMaskAny
+                       untilDate:[NSDate dateWithTimeIntervalSinceNow:timeout_ms / 1000.0]
+                          inMode:NSDefaultRunLoopMode
+                         dequeue:NO];
+}
+
+// An event of no kind, which `plat_poll_event` drops. It is in the queue until then, so a wake before the wait is not lost.
+void plat_wake(void) {
+    if (NSApp == nil)
+        return;
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                        location:NSZeroPoint
+                                   modifierFlags:0
+                                       timestamp:0
+                                    windowNumber:0
+                                         context:nil
+                                         subtype:0
+                                           data1:0
+                                           data2:0]
+             atStart:NO];
 }
 
 static CGImageRef make_image(CFDataRef data, int w, int h) {
