@@ -1041,7 +1041,7 @@ Jpeg/decode-start {m} jpeg planes = {
     ?/TooBig
   } else {
     for (0i64 ..< 3) \c = {
-      Plane/ensure (mut planes[c]) needed;
+      varray/ensure (mut planes[c]) needed;
     }
     ?/Ok (Jpeg/Decoding (reader = Jpeg/Bits (pos = jpeg.scan-start, buffer = 0, bits-left = 0), dc-predictions = array/repeat 0, unit-row = 0, unit-height = 8 * Jpeg/max-vertical jpeg, units-down = Jpeg/units-down jpeg))
   }
@@ -1157,7 +1157,7 @@ Jpeg/decode-eighth {m} jpeg colors bytes planes rgb = {
     #done ?/TooBig;
   }
   for (0i64 ..< 3) \c = {
-    Plane/ensure (mut planes[c]) needed;
+    varray/ensure (mut planes[c]) needed;
   }
 
   for (0i64 ..< units-down) \unit-row = {
@@ -1213,7 +1213,7 @@ Jpeg/decode-quarter {m} jpeg colors bytes planes rgb = {
     #done ?/TooBig;
   }
   for (0i64 ..< 3) \c = {
-    Plane/ensure (mut planes[c]) needed;
+    varray/ensure (mut planes[c]) needed;
   }
 
   for (0i64 ..< units-down) \unit-row = {

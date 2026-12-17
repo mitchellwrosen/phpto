@@ -85,24 +85,28 @@ file/Name/from-bytes {n} bytes = {
 // Read a part of a file, allowing short reads.
 file/_read-part-up-to : {n : i64}. file/Num, (offset : i64, count : i64), mut varray u8 n -> ?(Err | FileTooBig | Ok i64) ! IO;
 file/_read-part-up-to {n} file (offset, count) out = {
+  #err = ?/Err;
+  #too-big = ?/FileTooBig;
+  after x = ?/Ok x;
+
   start : i64 = varray/len out;
   mut chunk : array u8 65_536 = array/repeat 0;
   loop #done 0i64 \added = {
     remaining : i64 = count - added;
     if remaining <= 0 {
-      #done (?/Ok added);
+      #done added;
     }
     want : i64 = if remaining < 65_536 { remaining } else { 65_536 };
     num-bytes : i64 = libc/pread file.data (mut chunk) want (offset + added);
     if {
-      num-bytes == 0 = #done (?/Ok added);
+      num-bytes == 0 = #done added;
       num-bytes < 0 = {
         varray/truncate! (mut out) start;
-        #done ?/Err;
+        #err;
       }
       num-bytes > (n - varray/len out) = {
         varray/truncate! (mut out) start;
-        #done ?/FileTooBig;
+        #too-big;
       }
     }
     varray/append! (mut out) chunk[0 ..< num-bytes];

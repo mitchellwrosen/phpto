@@ -1,4 +1,4 @@
-// An event (internal)
+// An event (internal).
 platform/_Event : type = extern (
   kind : i32,
   key : i32,
@@ -6,6 +6,7 @@ platform/_Event : type = extern (
   y : i32,
 );
 
+// An event.
 platform/Event : type = data ?(
   | Click
   | FocusLost
@@ -24,6 +25,18 @@ platform/Event : type = data ?(
   | Unknown
 );
 
+// An event kind.
+platform/EventKind : type = data ?(
+  | Click
+  | FocusLost
+  | KeyDown
+  | KeyUp
+  | MouseMove
+  | None
+  | Quit
+  | Resize
+);
+
 // A key press.
 platform/Key : type = data ?(
   | Down
@@ -33,6 +46,20 @@ platform/Key : type = data ?(
   | Space
   | Up
 );
+
+// Decode an event kind.
+platform/EventKind/from-int : i32 -> ?(None | Some platform/EventKind);
+platform/EventKind/from-int = switch {
+  0 = ?/Some platform/EventKind/None;
+  1 = ?/Some platform/EventKind/KeyDown;
+  2 = ?/Some platform/EventKind/KeyUp;
+  3 = ?/Some platform/EventKind/MouseMove;
+  4 = ?/Some platform/EventKind/Click;
+  5 = ?/Some platform/EventKind/Resize;
+  6 = ?/Some platform/EventKind/Quit;
+  7 = ?/Some platform/EventKind/FocusLost;
+  else = ?/None;
+}
 
 // Decode a key press.
 platform/Key/from-int : i32 -> ?(None | Some platform/Key);
@@ -55,23 +82,23 @@ platform/Event/poll _ = {
   if platform/Event/_poll (mut event) == 0 {
     ?/NoEvent
   } else {
-    switch event.kind {
-      0 = ?/Event platform/Event/None;
-      1 = {
+    Some kind = platform/EventKind/from-int event.kind else #bad;
+    switch kind {
+      Click = ?/Event platform/Event/Click;
+      FocusLost = ?/Event platform/Event/FocusLost;
+      KeyDown = {
         Some key = platform/Key/from-int event.key else #bad;
         repeat : bool = event.x == 1;
         ?/Event (platform/Event/KeyDown (key, repeat))
       }
-      2 = {
+      KeyUp = {
         Some key = platform/Key/from-int event.key else #bad;
         ?/Event (platform/Event/KeyUp key)
       }
-      3 = ?/Event platform/Event/MouseMove;
-      4 = ?/Event platform/Event/Click;
-      5 = ?/Event (platform/Event/Resize (height = cast i64 event.y, width = cast i64 event.x));
-      6 = ?/Event platform/Event/Quit;
-      7 = ?/Event platform/Event/FocusLost;
-      else = ?/BadEvent;
+      MouseMove = ?/Event platform/Event/MouseMove;
+      None = ?/Event platform/Event/None;
+      Quit = ?/Event platform/Event/Quit;
+      Resize = ?/Event (platform/Event/Resize (height = cast i64 event.y, width = cast i64 event.x));
     }
   }
 }
@@ -80,11 +107,8 @@ platform/Event/poll _ = {
 platform/Event/_poll : mut platform/_Event -> i32 ! IO;
 platform/Event/_poll event = extern plat_poll_event (mut event);
 
-plat/open-window : {n : i64}. i32, i32, array u8 n -> unit ! IO;
-plat/open-window {n} w h title = extern plat_open_window w h title;
-
-plat/poll-event : mut array i32 4 -> i32 ! IO;
-plat/poll-event event = extern plat_poll_event event;
+platform/open-window : {n : i64}. (height : i32, width : i32, title : array u8 n) -> unit ! IO;
+platform/open-window (height, width, title) = extern plat_open_window width height title;
 
 // Waits until an event is pending, or `plat/wake` is called, or that many milliseconds have passed.
 plat/wait : i32 -> unit ! IO;

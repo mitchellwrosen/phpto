@@ -1,25 +1,11 @@
-// Makes `rgb` at least `needed` bytes long, in steps of a mebibyte of zeros.
-// Grows `plane` with zeros to at least `needed` bytes, a chunk at a time so that a small picture keeps its plane small.
-Plane/ensure : {m : i64}. mut varray u8 m, i64 -> unit;
-Plane/ensure plane needed = {
-  if varray/len plane < needed {
+// Grows `bytes` with zeros to at least `needed` bytes, a chunk at a time so that a small picture keeps its buffer small.
+varray/ensure : {m : i64}. mut varray u8 m, i64 -> unit;
+varray/ensure bytes needed = {
+  if varray/len bytes < needed {
     chunk : array u8 65_536 = array/repeat 0;
     loop {
-      if varray/len plane < needed {
-        varray/append! (mut plane) chunk;
-        loop;
-      }
-    }
-  }
-}
-
-Rgb/ensure : {r : i64}. mut varray u8 r, i64 -> unit;
-Rgb/ensure rgb needed = {
-  if varray/len rgb < needed {
-    chunk : array u8 1_048_576 = array/repeat 0;
-    loop {
-      if varray/len rgb < needed {
-        varray/append! (mut rgb) chunk;
+      if varray/len bytes < needed {
+        varray/append! (mut bytes) chunk;
         loop;
       }
     }
