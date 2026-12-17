@@ -8,13 +8,18 @@ libc/clock_gettime_nsec_np : i32 -> u64 ! IO;
 libc/clock_gettime_nsec_np clock = extern clock_gettime_nsec_np clock;
 
 libc/memcpy : {n : i64}. mut array u8 n, u64, i64 -> u64 ! IO;
-libc/memcpy into from count = extern memcpy into from count;
+libc/memcpy into from count = extern memcpy (mut into) from count;
 
 libc/open : {n : i64}. array u8 n, i32 -> i32 ! IO;
 libc/open path flags = extern open path flags ...;
 
-libc/pread : {n : i64}. i32, mut array u8 n, i64, i64 -> i64 ! IO;
-libc/pread {n} fd into count offset = extern pread fd into count offset;
+// Read into the room of a varray; the caller grows the varray by what was read.
+libc/pread : {n : i64}. i32, mut varray u8 n, i64, i64 -> i64 ! IO;
+libc/pread {n} fd into count offset = extern pread fd (mut into) count offset;
+
+// Read into an array.
+libc/pread-array : {n : i64}. i32, mut array u8 n, i64, i64 -> i64 ! IO;
+libc/pread-array {n} fd into count offset = extern pread fd (mut into) count offset;
 
 libc/write : {n : i64}. i32, array u8 n, i64 -> i64 ! IO;
 libc/write {n} fd bytes count = extern write fd bytes count;

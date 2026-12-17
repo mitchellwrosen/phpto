@@ -1,0 +1,2 @@
+i64/min : i64, i64 -> i64;
+i64/min x y = if x <= y { x } else { y }

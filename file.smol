@@ -90,26 +90,36 @@ file/_read-part-up-to {n} file (offset, count) out = {
   after x = ?/Ok x;
 
   start : i64 = varray/len out;
-  mut chunk : array u8 65_536 = array/repeat 0;
   loop #done 0i64 \added = {
     remaining : i64 = count - added;
     if remaining <= 0 {
       #done added;
     }
-    want : i64 = if remaining < 65_536 { remaining } else { 65_536 };
-    num-bytes : i64 = libc/pread file.data (mut chunk) want (offset + added);
+    room : i64 = n - varray/len out;
+    if room == 0 {
+      // Out is full: more file means it was too big, none means it fit exactly.
+      mut probe : array u8 1 = array/repeat 0;
+      got : i64 = libc/pread-array file.data (mut probe) 1 (offset + added);
+      if {
+        got == 0 = #done added;
+        got < 0 = {
+          varray/truncate! (mut out) start;
+          #err;
+        }
+      }
+      varray/truncate! (mut out) start;
+      #too-big;
+    }
+    want : i64 = i64/min remaining room;
+    num-bytes : i64 = libc/pread file.data (mut out) want (offset + added);
+    varray/unsafe-grow! (mut out) (if num-bytes > 0 { num-bytes } else { 0 });
     if {
       num-bytes == 0 = #done added;
       num-bytes < 0 = {
         varray/truncate! (mut out) start;
         #err;
       }
-      num-bytes > (n - varray/len out) = {
-        varray/truncate! (mut out) start;
-        #too-big;
-      }
     }
-    varray/append! (mut out) chunk[0 ..< num-bytes];
     loop (added + num-bytes);
   }
 }
